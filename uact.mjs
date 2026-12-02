@@ -233,7 +233,7 @@ async function handleDaemon(sub, flags) {
     printOutput(res.data, {
       asJson,
       formatter: (d) =>
-        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
+        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
     });
     return;
   }
@@ -297,7 +297,7 @@ async function handleDaemon(sub, flags) {
         printOutput(res.data, {
           asJson,
           formatter: (d) =>
-            `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) extId=${d.ext?.extId || '?'}`,
+            `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'}) extId=${d.ext?.extId || '?'}`,
         });
         return;
       }
@@ -314,7 +314,7 @@ async function handleDaemon(sub, flags) {
           {
             ok: false,
             error: {
-              code: isIso ? 'isolated_desktop' : 'cua_down',
+              code: isIso ? 'isolated_desktop' : 'desktop_down',
               message: `uactd exited early during startup. ${logTail}`,
             },
           },
@@ -336,7 +336,7 @@ async function handleDaemon(sub, flags) {
 }
 
 function usage() {
-  return `uact v2 — Unified Desktop (cua-driver) + Zero-Port Chrome Extension (uact-ext) + Raw CDP thin CLI
+  return `uact v2 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) + Raw CDP CLI
 Usage (recommended: node uact.mjs ...):
   uact health [--json]
   uact targets [--ports 9222,9332] [--no-ext] [--app <name>] [--pid <n>] [--on-screen] [--json]
@@ -448,7 +448,7 @@ async function main() {
         const instTags = Array.isArray(d.ext?.instances) && d.ext.instances.length > 0
           ? `[${d.ext.instances.map((x) => `${x.instanceId}${x.browser ? `:${x.browser}` : ''}`).join(',')}]`
           : '';
-        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'},epoch=${d.cua?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'},epoch=${d.desktop?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
       },
     });
     return;

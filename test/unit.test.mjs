@@ -30,12 +30,7 @@ import {
   validateWebSocketUrlForPort,
 } from '../lib/cdp-bridge.mjs';
 import { ExtHub, computeHmacHex } from '../lib/ext-hub.mjs';
-import {
-  estimateDesktopStepsBudgetMs,
-  parseListWindows,
-  parseRefusedText,
-  unpackMcpToolResult,
-} from '../lib/cua-bridge.mjs';
+import { WinBridge, formatDesktopSnapshot } from '../lib/win-bridge.mjs';
 import { createGatewayServer } from '../uactd.mjs';
 
 test('CDP port whitelist, permanent 9223 block & custom UACT_FORBIDDEN_CDP_PORTS', () => {
@@ -187,61 +182,58 @@ test('KeyedMutex: serializes same key, enforces maxQueue and queue timeout', asy
   await hold;
 });
 
-test('cua-bridge parsers: golden hostile list_windows, refused(), not verified, budget formula', () => {
-  const sampleText = [
-    '✅ Found 3 window(s)',
-    '-  (pid 57904) "(2) Demo User: "Why "quoted"?" / Example - Google Chrome" [window_id: 10028736]',
-    '-  (pid 51224) "AWS Quick" [window_id: 16321382] [off-screen]',
-    '- Notepad (pid 49356) "无标题 - 记事本" [window_id: 82119142]',
-  ].join('\n');
+test('Self-developed WinBridge formatDesktopSnapshot filters noise, supports query/tail & semantic diff', async () => {
+  const raw1 = {
+    revision: 1,
+    title: 'Notepad',
+    nodes: [
+      { idx: 1, depth: 0, role: 'Window', name: 'Notepad', value: '', enabled: true, focusable: false, runtimeId: '1.1' },
+      { idx: 2, depth: 1, role: 'Pane', name: '', value: '', enabled: true, focusable: false, runtimeId: '1.2' },
+      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello', enabled: true, focusable: true, runtimeId: '1.3' },
+      { idx: 4, depth: 1, role: 'Button', name: 'Save', value: '', enabled: true, focusable: true, runtimeId: '1.4' },
+    ],
+  };
+  const s1 = formatDesktopSnapshot(raw1, {});
+  assert.equal(s1.sinceStatus, 'full');
+  assert.match(s1.text, /\[w1:3\] Edit "Text Editor" \[value="Hello" focusable\]/);
+  assert.doesNotMatch(s1.text, /Pane/);
 
-  const wins = parseListWindows({ text: sampleText, structuredContent: null });
-  assert.equal(wins.length, 3);
-  assert.equal(wins[0].target, 'win:57904:10028736');
-  assert.match(wins[0].title, /"quoted"/);
-  assert.equal(wins[1].onScreen, false);
-  assert.equal(wins[2].app, 'Notepad');
+  const sQuery = formatDesktopSnapshot(raw1, { query: 'Save' });
+  assert.equal(sQuery.returnedElements, 1);
+  assert.match(sQuery.text, /\[w1:4\] Button "Save"/);
 
-  // os error 5 must NOT map to needs_elevation
-  const rOs5 = parseRefusedText('refused (browser_route_unavailable): could not create root: 拒绝访问。 (os error 5)');
-  assert.equal(rOs5.code, 'browser_route_unavailable');
+  const sTail = formatDesktopSnapshot(raw1, { maxElements: 1, tail: true });
+  assert.equal(sTail.returnedElements, 1);
+  assert.equal(sTail.truncated, true);
+  assert.match(sTail.text, /\[w1:4\] Button "Save"/);
 
-  // explicit UIPI / elevated denial DOES map to needs_elevation
-  const rElev = parseRefusedText('refused (uipi_blocked): target window is elevated administrator process');
-  assert.equal(rElev.code, 'needs_elevation');
+  const raw2 = {
+    revision: 2,
+    title: 'Notepad',
+    nodes: [
+      ...raw1.nodes.slice(0, 2),
+      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello ShipFirst', enabled: true, focusable: true, runtimeId: '1.3' },
+      raw1.nodes[3],
+    ],
+  };
+  const s2 = formatDesktopSnapshot(raw2, { since: 'latest', prevSnapshots: [s1.snapRecord] });
+  assert.equal(s2.sinceStatus, 'diff');
+  assert.match(s2.text, /~ - \[w2:3\] Edit "Text Editor" \[value="Hello ShipFirst" focusable\]/);
+  assert.doesNotMatch(s2.text, /Save/);
 
-  // unpack catches refused even when structuredContent exists
-  const u1 = unpackMcpToolResult({
-    result: {
-      structuredContent: { ok: true },
-      content: [{ type: 'text', text: 'refused (browser_binding_stale): process gone' }],
-    },
-  });
-  assert.equal(u1.ok, false);
-  assert.equal(u1.code, 'browser_binding_stale');
-
-  // unpack marks verified=false on 'Sent, effect not verified'
-  const u2 = unpackMcpToolResult({
-    result: {
-      content: [{ type: 'text', text: 'Sent, effect not verified: Set AXValue on [0]' }],
-    },
-  });
-  assert.equal(u2.ok, true);
-  assert.equal(u2.verified, false);
-
-  // budget includes type_text length * delayMs
-  const budget = estimateDesktopStepsBudgetMs([
-    { op: 'type_text', text: '1234567890', delayMs: 100 },
-    { op: 'click' },
-  ], 500);
-  assert.equal(budget, 3000 + 1000 + 3000 + 500);
+  // Disabled WinBridge (e.g. --browser-only) stays disabled and does not spawn worker
+  const wbDisabled = new WinBridge({ enabled: false });
+  assert.equal(wbDisabled.enabled, false);
+  assert.equal(wbDisabled.health().status, 'disabled');
+  const st = await wbDisabled.start();
+  assert.equal(st.enabled, false);
 });
 
 test('HTTP gateway security: real fetch auth, Origin/Sec-Fetch-Site/Host 403, 413 body cap, target guards', async () => {
   const token = 'test-secret-token-123456';
   const { server } = createGatewayServer({
     token,
-    cuaBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
+    desktopBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
     cdpBridge: { stats: () => ({ activeSockets: 0, cachedSnapshots: 0 }), listPagesOnPorts: async () => [] },
     integrityLevel: 'Medium',
   });
@@ -448,7 +440,7 @@ test('RFC 6455 /ext WebSocket: Origin guard, permessage-deflate ignore, frame gu
     token,
     extToken,
     extHub,
-    cuaBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
+    desktopBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
     cdpBridge: { stats: () => ({ activeSockets: 0, cachedSnapshots: 0 }), listPagesOnPorts: async () => [] },
     integrityLevel: 'Medium',
   });
@@ -1053,7 +1045,7 @@ test('/ext-cdp dual gate, 9-method allowlist, canonical upload path, 16MiB limit
     token,
     extHub: fakeExtHub,
     env: { UACT_UPLOAD_ROOTS: uploadDir },
-    cuaBridge: { enabled: false, health: () => ({ enabled: false }) },
+    desktopBridge: { enabled: false, health: () => ({ enabled: false }) },
     cdpBridge: { stats: () => ({}), detachUnlocked: async () => {} },
   });
   await new Promise((r) => srvOff.server.listen(0, '127.0.0.1', r));
@@ -1085,7 +1077,7 @@ test('/ext-cdp dual gate, 9-method allowlist, canonical upload path, 16MiB limit
       UACT_EXT_CDP_INSTANCES: 'instA',
       UACT_UPLOAD_ROOTS: uploadDir,
     },
-    cuaBridge: { enabled: false, health: () => ({ enabled: false }) },
+    desktopBridge: { enabled: false, health: () => ({ enabled: false }) },
     cdpBridge: { stats: () => ({}), detachUnlocked: async () => {} },
   });
   await new Promise((r) => srvOn.server.listen(0, '127.0.0.1', r));

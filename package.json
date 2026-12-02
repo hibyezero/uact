@@ -21,13 +21,15 @@
   },
   "scripts": {
     "test": "node --test test/unit.test.mjs",
-    "daemon:start": "node ./uact.mjs daemon start --browser-only",
+    "daemon:start": "node ./uact.mjs daemon start",
     "daemon:stop": "node ./uact.mjs daemon stop",
     "health": "node ./uact.mjs health"
   },
   "keywords": [
     "ai-agent",
     "browser-automation",
+    "desktop-automation",
+    "windows-uia",
     "chrome-extension",
     "cdp",
     "accessibility-tree",

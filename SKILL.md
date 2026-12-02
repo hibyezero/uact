@@ -1,13 +1,13 @@
 ---
 name: uact-browser-desktop
-description: "Zero-port Chrome/Edge extension bridge + Windows desktop automation CLI (uact v2) for AI agents. Handles rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, semantic AX diffs, and human-paced batch form filling."
+description: "100% self-developed, zero-dependency, zero-external-binary Chrome/Edge extension bridge + native Windows UIA desktop CLI (uact v2) for AI agents. Handles rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, semantic AX diffs, human-paced batch form filling, and native desktop windows."
 ---
 
-# uact v2 Agent Playbook (Browser + Optional Desktop Control)
+# uact v2 Agent Playbook (Browser + Native Windows Desktop Control)
 
-**TL;DR**: `uact` is a zero-dependency Node.js (>=20) CLI (`uact ...` if linked via `npm link`, or `node <path-to-uact>/uact.mjs ...`) backed by a local daemon (`uactd`) that unifies:
+**TL;DR**: `uact` is a 100% self-developed, zero-dependency, zero-external-binary Node.js (>=20) CLI (`uact ...` if linked via `npm link`, or `node <path-to-uact>/uact.mjs ...`) backed by a local daemon (`uactd`) that unifies:
 - **Zero-port Chrome/Edge extension bridge (`ext:<instanceId>:<tabId>`)** — works inside your live browser profile without `--remote-debugging-port`, strictly scoped to tabs inside the `"UACT"` TabGroup.
-- **Optional raw CDP (`cdp:<port>:<targetId>`)** and **Windows background UIA desktop driver (`win:<pid>:<hwnd>`)**.
+- **Built-in native Windows UIA desktop engine (`win:<pid>:<hwnd>`)** — powered directly by Windows .NET `UIAutomationClient` + Win32 APIs (no external driver binaries; automatically skipped on macOS/Linux) and optional raw CDP (`cdp:<port>:<targetId>`).
 
 ---
 
@@ -32,7 +32,7 @@ node <path-to-uact>/uact.mjs targets
 
 - **Ready criteria**: `health` prints `OK` with `ext=connected(N)` (`N >= 1`), and `EXT_PAGES` lists your target tab.
 - **Troubleshooting**:
-  - `unreachable` → Start the daemon in browser-only mode: `node <path-to-uact>/uact.mjs daemon start --browser-only` (or `daemon start` when `UACT_CUA_EXE` is configured for Windows desktop control).
+  - `unreachable` → Start the daemon: `node <path-to-uact>/uact.mjs daemon start` (on Windows interactive desktops, enables both browser + native UIA desktop channels with zero flags; on macOS/Linux, automatically runs browser-only; pass `--browser-only` if running inside an isolated Windows session with `0xC0000142`).
   - `ext=disconnected` → Load `<path-to-uact>/ext` via `chrome://extensions` (Developer Mode → Load unpacked). Starting `uactd` automatically writes `ext/config.local.json` for mutual HMAC pairing.
   - Target tab missing from `EXT_PAGES` → Click the UACT toolbar icon once on that tab to add it to the `"UACT"` TabGroup, or call `open-tab <url>`.
 
@@ -103,3 +103,23 @@ Run `node <path-to-uact>/uact.mjs <cmd> --help` for full per-command help. On Wi
 | Coordinate click (icons/canvas) | `[{"op":"click","x":640,"y":360}]` | Supports `--human` Bezier pointer trajectory |
 | Scroll / Sleep | `[{"op":"scroll","deltaY":500}]` / `[{"op":"wait","ms":1000}]` | Single `wait` step max 10000ms |
 | Desktop `win:` key input | `[{"op":"press_key","key":"Enter"}]` | Background delivery by default; pass `--foreground` if a native dialog requires focus |
+
+---
+
+## 5. Native Windows Desktop Workflow (`win:` Targets)
+
+On Windows interactive desktops, `uact` controls native desktop windows via built-in `.NET UIAutomationClient` + Win32 APIs (zero external binaries, UIA Patterns first so background clicks/edits avoid stealing focus):
+
+```bash
+# Launch a whitelisted desktop app (configure extra apps via UACT_ALLOWED_APPS)
+node <path-to-uact>/uact.mjs launch notepad
+
+# Snapshot UIA tree (tokens formatted as w<rev>:<idx>) & incremental diff
+node <path-to-uact>/uact.mjs snap win:<pid>:<hwnd> --query "Edit|Button"
+node <path-to-uact>/uact.mjs fill win:<pid>:<hwnd> w1:3 "Hello native UIA"
+node <path-to-uact>/uact.mjs click win:<pid>:<hwnd> w1:4
+node <path-to-uact>/uact.mjs snap win:<pid>:<hwnd> --since latest
+
+# Terminate only PIDs launched by uact
+node <path-to-uact>/uact.mjs kill <pid>
+```

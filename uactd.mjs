@@ -25,12 +25,13 @@ import {
   validateUploadFiles,
 } from './lib/config.mjs';
 import { KeyedMutex, MutexError } from './lib/mutex.mjs';
-import { CuaBridge, CuaError } from './lib/cua-bridge.mjs';
+import { WinBridge, WinBridgeError } from './lib/win-bridge.mjs';
 import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
 import { attachUpgradeHandler } from './lib/ws-server.mjs';
 import { ExtHub } from './lib/ext-hub.mjs';
 
 export function detectIntegrityLevel() {
+  if (process.platform !== 'win32') return Promise.resolve('unknown');
   return new Promise((resolve) => {
     const child = cp.spawn('whoami.exe', ['/groups'], {
       windowsHide: true,
@@ -56,6 +57,7 @@ export function detectIntegrityLevel() {
 }
 
 function hardenPathBestEffort(targetPath, { isDir = false } = {}) {
+  if (process.platform !== 'win32') return;
   try {
     const user = os.userInfo().username;
     if (!user) return;
@@ -186,7 +188,7 @@ export function createGatewayServer({
   token = crypto.randomBytes(32).toString('hex'),
   extToken = crypto.randomBytes(32).toString('hex'),
   env = process.env,
-  cuaBridge,
+  desktopBridge,
   cdpBridge,
   extHub = null,
   mutex = new KeyedMutex({ maxQueue: 16 }),
@@ -261,7 +263,7 @@ export function createGatewayServer({
     const handleErr = (err, auditMeta = null) => {
       let status = 500;
       if (typeof err?.status === 'number') status = err.status;
-      else if (err instanceof CuaError || err instanceof CdpError || err instanceof MutexError) status = err.status;
+      else if (err instanceof WinBridgeError || err instanceof CdpError || err instanceof MutexError) status = err.status;
       const code = err?.code || 'internal_error';
       const defaultRetry = status >= 400 && status < 500 && status !== 409 && status !== 422 ? 'safe' : 'unsafe';
       const retry = err?.retry || defaultRetry;
@@ -296,7 +298,7 @@ export function createGatewayServer({
             integrityLevel === 'High' || integrityLevel === 'System'
               ? `Gateway running at ${integrityLevel} integrity; Medium clients can reach it via loopback.`
               : null,
-          cua: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
+          desktop: desktopBridge ? desktopBridge.health() : { enabled: false, status: 'disabled' },
           cdp: cdpBridge ? cdpBridge.stats() : { activeSockets: 0, cachedSnapshots: 0 },
           ext: extHub ? { extId: getPinnedExtId(env), ...extHub.stats() } : { connected: false, instanceCount: 0, instances: [] },
           mutex: mutex.stats(),
@@ -542,8 +544,8 @@ export function createGatewayServer({
         };
 
         const [windows, extPages, pages] = await Promise.all([
-          cuaBridge && cuaBridge.enabled
-            ? mutex.run('cua:desktop', (ctx) => cuaBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
+          desktopBridge && desktopBridge.enabled
+            ? mutex.run('win:desktop', (ctx) => desktopBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
             : Promise.resolve([]),
           extHub && !noExt ? extHub.listAllTabs(3000) : Promise.resolve([]),
           cdpBridge && ports.length > 0 ? cdpBridge.listPagesOnPorts(ports, 3000) : Promise.resolve([]),
@@ -598,13 +600,13 @@ export function createGatewayServer({
             async (ctx) => {
               if (pathname === '/snap') {
                 return parsed.kind === 'win'
-                  ? cuaBridge.snapWindowUnlocked(parsed, body, ctx)
+                  ? desktopBridge.snapWindowUnlocked(parsed, body, ctx)
                   : cdpBridge.snapUnlocked(parsed, body, ctx);
               }
               if (pathname === '/act') {
                 return isBrowser
                   ? cdpBridge.actUnlocked(parsed, body, ctx)
-                  : cuaBridge.actUnlocked(parsed, body, ctx);
+                  : desktopBridge.actUnlocked(parsed, body, ctx);
               }
               if (pathname === '/eval') {
                 return cdpBridge.evalUnlocked(parsed, body, ctx);
@@ -742,22 +744,26 @@ async function main() {
   }
 
   const integrityLevel = await detectIntegrityLevel();
-  const cuaBridge = new CuaBridge({ env: process.env, enabled: !browserOnly });
+  const desktopBridge = new WinBridge({ env: process.env, enabled: !browserOnly });
   const token = crypto.randomBytes(32).toString('hex');
   const extToken = crypto.randomBytes(32).toString('hex');
   const extHub = new ExtHub({ extToken, env: process.env });
   const cdpBridge = new CdpBridge({ env: process.env, extHub });
 
   if (!browserOnly) {
-    try {
-      const st = await cuaBridge.start();
-      log(`cua-driver ready (version=${st.version}, epoch=${st.driverEpoch})`);
-    } catch (err) {
-      log(`cua-driver startup failed: ${err.code || 'err'} - ${err.message}. Hint: run "uact daemon start --browser-only" if you only need browser automation, or set UACT_CUA_EXE.`);
-      await cuaBridge.stop().catch(() => {});
-      cdpBridge.closeAll();
-      extHub.closeAll();
-      process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
+    if (desktopBridge.enabled) {
+      try {
+        const st = await desktopBridge.start();
+        log(`native desktop UIA worker ready (version=${st.version}, epoch=${st.driverEpoch})`);
+      } catch (err) {
+        log(`native desktop UIA startup failed: ${err.code || 'err'} - ${err.message}. Hint: run "node uact.mjs daemon start --browser-only" if you are in an isolated desktop session or only need browser automation.`);
+        await desktopBridge.stop().catch(() => {});
+        cdpBridge.closeAll();
+        extHub.closeAll();
+        process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
+      }
+    } else {
+      log(`native desktop UIA skipped (platform=${process.platform}; running browser-only mode)`);
     }
   }
 
@@ -798,7 +804,7 @@ async function main() {
     server.closeAllConnections?.();
     await Promise.allSettled([
       new Promise((resolve) => server.close(() => resolve())),
-      cuaBridge.stop().catch(() => {}),
+      desktopBridge.stop().catch(() => {}),
     ]);
     clearTimeout(forceExitTimer);
     log('uactd shutdown clean exit');
@@ -809,7 +815,7 @@ async function main() {
     token,
     extToken,
     env: process.env,
-    cuaBridge,
+    desktopBridge,
     cdpBridge,
     extHub,
     auditFile: rt.auditFile,
@@ -838,7 +844,7 @@ async function main() {
         startedAt: new Date().toISOString(),
         browserOnly,
         integrityLevel,
-        cuaVersion: cuaBridge.serverVersion,
+        desktopVersion: desktopBridge.serverVersion,
       },
       { retries: 5, hardenDir: true },
     );
