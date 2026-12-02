@@ -329,16 +329,24 @@ export function createGatewayServer({
             return sendJson(res, 403, { ok: false, error: { code: gate.code, retry: 'safe', message: gate.message } });
           }
         }
-        const out = await extHub.openTab(
-          url,
-          {
+        const instLockKey = `ext-tabgroup:${body.instanceId || 'default'}`;
+        const out = await mutex.run(instLockKey, async () => {
+          const openOpts = {
             instanceId: body.instanceId || null,
             requireInstanceId: Boolean(body.requireInstanceId),
             active: Boolean(body.active),
             autoAcceptDialogs,
-          },
-          5000,
-        );
+          };
+          try {
+            return await extHub.openTab(url, openOpts, 5000);
+          } catch (err) {
+            if (/No group with id/i.test(String(err?.message || ''))) {
+              await new Promise((r) => setTimeout(r, 150));
+              return await extHub.openTab(url, openOpts, 5000);
+            }
+            throw err;
+          }
+        }, { deadlineMs: Date.now() + 12_000 });
         appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: out.target, ops: ['open_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });
         return sendJson(res, 200, out);
       }
@@ -371,7 +379,9 @@ export function createGatewayServer({
               cdpBridge.sessions.delete(parsed.lockKey);
               if (s) s.closed = true;
             }
-            await extHub.closeTab(parsed.instanceId, parsed.tabId, { forceBeforeUnload }, 6000);
+            await mutex.run(`ext-tabgroup:${parsed.instanceId}`, async () => {
+              await extHub.closeTab(parsed.instanceId, parsed.tabId, { forceBeforeUnload }, 6000);
+            }, { deadlineMs });
             return { ok: true, target: parsed.raw, closed: true };
           }, { deadlineMs });
           appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['close_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });

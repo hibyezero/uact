@@ -400,9 +400,16 @@ async function handleRpc(id, op, payload) {
       }
       const tab = await chrome.tabs.create({ url, active: Boolean(payload?.active) });
       const groups = await chrome.tabGroups.query({ title: UACT_GROUP_TITLE, windowId: tab.windowId });
-      const gid = groups[0]
-        ? await chrome.tabs.group({ groupId: groups[0].id, tabIds: [tab.id] })
-        : await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
+      let gid;
+      if (groups[0]) {
+        try {
+          gid = await chrome.tabs.group({ groupId: groups[0].id, tabIds: [tab.id] });
+        } catch {
+          gid = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
+        }
+      } else {
+        gid = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
+      }
       await chrome.tabGroups.update(gid, { title: UACT_GROUP_TITLE, color: 'blue' });
       await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#0969da' }).catch(() => {});
       await chrome.action.setBadgeText({ tabId: tab.id, text: 'ON' }).catch(() => {});
