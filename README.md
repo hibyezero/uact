@@ -46,7 +46,7 @@ Measured on real-world browser workflows:
 
 | Metric | uact v2 (`--forms` + batch `act --human`) | Traditional Step-by-Step Browser Agent |
 |---|---|---|
-| **27-field PlatoForms complex form** (iframe + radios + checkboxes + file upload + date/phone pickers) | **27–29s** end-to-end | ~3–4 minutes |
+| **27-field PlatoForms complex form** (iframe + radios + checkboxes + file upload + date/phone pickers) | **27–29s** pure human fill (**37s** end-to-end incl. upload, submit & 5 screenshots) | ~3–4 minutes (skipped upload) |
 | **Token consumption per workflow** | **80%+ reduction** (`--forms`, `--frame`, `--since latest`, `--observe`) | Full DOM / screenshot every turn |
 | **Browser startup & login friction** | **Zero** — reuses your live Chrome/Edge session | Relaunch profile or open global debug port |
 | **Third-party runtime dependencies & external binaries** | **0** (100% self-developed Node.js >= 20 + MV3 JS + native Windows .NET UIA/Win32) | Hundreds of MB (browser binaries + external drivers + deps) |
