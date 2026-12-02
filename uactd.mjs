@@ -1,0 +1,881 @@
+import cp from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PORT,
+  DEFAULT_TIMEOUT_MS,
+  EXIT_CODES,
+  MAX_BODY_BYTES,
+  MAX_TIMEOUT_MS,
+  PINNED_EXT_ID,
+  PINNED_EXT_ORIGIN,
+  getAllowedExtOrigins,
+  getExtConfigPath,
+  getForbiddenUrlHosts,
+  getPinnedExtId,
+  getRuntimePaths,
+  isBrowserTargetKind,
+  isCdpPortAllowed,
+  isForbiddenUrl,
+  parseTarget,
+  validateUploadFiles,
+} from './lib/config.mjs';
+import { KeyedMutex, MutexError } from './lib/mutex.mjs';
+import { CuaBridge, CuaError } from './lib/cua-bridge.mjs';
+import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
+import { attachUpgradeHandler } from './lib/ws-server.mjs';
+import { ExtHub } from './lib/ext-hub.mjs';
+
+export function detectIntegrityLevel() {
+  return new Promise((resolve) => {
+    const child = cp.spawn('whoami.exe', ['/groups'], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let out = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve('unknown');
+    }, 3000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (c) => { out += c; });
+    child.on('error', () => { clearTimeout(timer); resolve('unknown'); });
+    child.on('close', () => {
+      clearTimeout(timer);
+      if (/S-1-16-12288|High Mandatory Level/i.test(out)) return resolve('High');
+      if (/S-1-16-16384|System Mandatory Level/i.test(out)) return resolve('System');
+      if (/S-1-16-8192|Medium Mandatory Level/i.test(out)) return resolve('Medium');
+      if (/S-1-16-4096|Low Mandatory Level/i.test(out)) return resolve('Low');
+      resolve('unknown');
+    });
+  });
+}
+
+function hardenPathBestEffort(targetPath, { isDir = false } = {}) {
+  try {
+    const user = os.userInfo().username;
+    if (!user) return;
+    const args = isDir
+      ? [
+          targetPath,
+          '/inheritance:r',
+          '/grant:r',
+          `${user}:(OI)(CI)(F)`,
+          'SYSTEM:(OI)(CI)(F)',
+          'BUILTIN\\Users:(OI)(CI)(RX)',
+          'NT AUTHORITY\\Authenticated Users:(OI)(CI)(RX)',
+        ]
+      : [
+          targetPath,
+          '/inheritance:r',
+          '/grant:r',
+          `${user}:(F)`,
+          'SYSTEM:(F)',
+          'BUILTIN\\Users:(R)',
+          'NT AUTHORITY\\Authenticated Users:(R)',
+        ];
+    cp.spawnSync('icacls.exe', args, { windowsHide: true, stdio: 'ignore', timeout: 2500 });
+  } catch {}
+}
+
+function safeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        reject({ status: 413, code: 'payload_too_large', message: `Request body exceeds ${maxBytes} bytes` });
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject({ status: 400, code: 'invalid_args', message: 'JSON body must be an object' });
+        }
+        resolve(parsed);
+      } catch (e) {
+        reject({ status: 400, code: 'invalid_args', message: `Malformed JSON body: ${e.message}` });
+      }
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject({ status: 400, code: 'invalid_args', message: err.message });
+    });
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function appendAudit(auditFile, entry) {
+  if (!auditFile) return;
+  try {
+    fs.appendFileSync(auditFile, JSON.stringify(entry) + '\n', 'utf8');
+  } catch {}
+}
+
+// Minimal CDP method allowlist for POST /ext-cdp (zero-port driver; strictly blocks Runtime.enable/Network.*/Storage.*)
+const EXT_CDP_ALLOWED_METHODS = new Set([
+  'Runtime.evaluate',
+  'DOM.setFileInputFiles',
+  'Input.insertText',
+  'Input.dispatchKeyEvent',
+  'Input.dispatchMouseEvent',
+  'Emulation.setFocusEmulationEnabled',
+  'Page.enable',
+  'Page.handleJavaScriptDialog',
+  'Page.captureScreenshot',
+]);
+const EXT_CDP_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB for large base64 PNG payloads
+const EXT_CDP_MAX_SCREENSHOT_BYTES = 12 * 1024 * 1024;
+
+function checkExtCdpDualGate(env, instanceId) {
+  if (String(env?.UACT_ALLOW_EXT_CDP || '') !== '1') {
+    return {
+      ok: false,
+      code: 'ext_cdp_disabled',
+      message: 'POST /ext-cdp and auto-dialog modes are disabled (set UACT_ALLOW_EXT_CDP=1 and UACT_EXT_CDP_INSTANCES=<ids>)',
+    };
+  }
+  const allowList = new Set(
+    String(env?.UACT_EXT_CDP_INSTANCES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  if (allowList.size === 0 || !instanceId || !allowList.has(String(instanceId))) {
+    return {
+      ok: false,
+      code: 'ext_cdp_instance_forbidden',
+      message: `Extension instance "${instanceId || ''}" is not in UACT_EXT_CDP_INSTANCES allowlist`,
+    };
+  }
+  return { ok: true };
+}
+
+export function createGatewayServer({
+  token = crypto.randomBytes(32).toString('hex'),
+  extToken = crypto.randomBytes(32).toString('hex'),
+  env = process.env,
+  cuaBridge,
+  cdpBridge,
+  extHub = null,
+  mutex = new KeyedMutex({ maxQueue: 16 }),
+  auditFile = null,
+  integrityLevel = 'unknown',
+  allowedExtOrigins = getAllowedExtOrigins(env),
+  onShutdownRequest = null,
+} = {}) {
+  const startedAt = Date.now();
+  let boundPort = null;
+
+  // Lightweight attach cache for /ext-cdp; automatically invalidated on detach/disconnect/close
+  const extCdpReadyTabs = new Set();
+  if (extHub) {
+    extHub.on('cdp_detach', (ev) => {
+      if (ev?.instanceId && Number.isInteger(ev?.tabId)) {
+        extCdpReadyTabs.delete(`ext:${ev.instanceId}:${ev.tabId}`);
+      }
+    });
+    extHub.on('disconnected', (instId) => {
+      const prefix = `ext:${instId}:`;
+      for (const k of [...extCdpReadyTabs]) {
+        if (k.startsWith(prefix)) extCdpReadyTabs.delete(k);
+      }
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const t0 = Date.now();
+    let urlObj;
+    let pathname = '/';
+    try {
+      urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+      pathname = urlObj.pathname;
+    } catch {
+      return sendJson(res, 400, {
+        ok: false,
+        error: { code: 'invalid_args', retry: 'safe', message: 'Malformed request URL' },
+      });
+    }
+
+    // 1. Block ALL browser-originated HTTP requests (CSRF / PNA); keep Node fetch's sec-fetch-mode untouched
+    if (req.headers['origin'] !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+      return sendJson(res, 403, {
+        ok: false,
+        error: { code: 'forbidden', retry: 'safe', message: 'Browser cross-origin / Origin / Sec-Fetch-Site requests are forbidden' },
+      });
+    }
+
+    // 2. Strict Host check (anti DNS-rebinding)
+    const host = String(req.headers['host'] || '').toLowerCase();
+    const expectedPort = boundPort ?? server.address()?.port;
+    const validHosts = expectedPort
+      ? new Set([`127.0.0.1:${expectedPort}`, `localhost:${expectedPort}`])
+      : new Set(['127.0.0.1', 'localhost']);
+    if (!validHosts.has(host)) {
+      return sendJson(res, 403, {
+        ok: false,
+        error: { code: 'forbidden', retry: 'safe', message: `Invalid Host header: ${host}` },
+      });
+    }
+
+    // 3. Bearer token auth (constant-time)
+    const auth = String(req.headers['authorization'] || '');
+    if (!auth.startsWith('Bearer ') || !safeEqualString(auth.slice(7), token)) {
+      return sendJson(res, 401, {
+        ok: false,
+        error: { code: 'unauthorized', retry: 'safe', message: 'Missing or invalid Bearer token' },
+      });
+    }
+
+    const handleErr = (err, auditMeta = null) => {
+      let status = 500;
+      if (typeof err?.status === 'number') status = err.status;
+      else if (err instanceof CuaError || err instanceof CdpError || err instanceof MutexError) status = err.status;
+      const code = err?.code || 'internal_error';
+      const defaultRetry = status >= 400 && status < 500 && status !== 409 && status !== 422 ? 'safe' : 'unsafe';
+      const retry = err?.retry || defaultRetry;
+      const message = err?.message || String(err);
+      if (auditMeta) {
+        appendAudit(auditFile, {
+          ts: new Date().toISOString(),
+          route: pathname,
+          target: auditMeta.target,
+          ops: auditMeta.ops,
+          durationMs: Date.now() - t0,
+          ok: false,
+          errorCode: code,
+        });
+      }
+      return sendJson(res, status, {
+        ok: false,
+        error: { code, retry, message, ...(err?.details ? { details: err.details } : {}) },
+      });
+    };
+
+    try {
+      // GET /health
+      if (req.method === 'GET' && pathname === '/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          port: expectedPort,
+          uptimeMs: Date.now() - startedAt,
+          integrityLevel,
+          integrityWarning:
+            integrityLevel === 'High' || integrityLevel === 'System'
+              ? `Gateway running at ${integrityLevel} integrity; Medium clients can reach it via loopback.`
+              : null,
+          cua: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
+          cdp: cdpBridge ? cdpBridge.stats() : { activeSockets: 0, cachedSnapshots: 0 },
+          ext: extHub ? { extId: getPinnedExtId(env), ...extHub.stats() } : { connected: false, instanceCount: 0, instances: [] },
+          mutex: mutex.stats(),
+        });
+      }
+
+      // POST /shutdown
+      if (req.method === 'POST' && pathname === '/shutdown') {
+        sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
+        if (onShutdownRequest) setImmediate(() => onShutdownRequest());
+        return;
+      }
+
+      // POST /open-tab (creates a managed tab inside the UACT TabGroup via uact-ext)
+      if (req.method === 'POST' && pathname === '/open-tab') {
+        const body = await readJsonBody(req);
+        if (!extHub) {
+          return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: 'Extension bridge not enabled' } });
+        }
+        const url = String(body.url || '');
+        if (!/^https?:\/\//i.test(url)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_args', retry: 'safe', message: 'open-tab requires http(s) url' } });
+        }
+        const autoAcceptDialogs = Boolean(body.autoAcceptDialogs);
+        if (autoAcceptDialogs) {
+          const gate = checkExtCdpDualGate(env, body.instanceId || null);
+          if (!gate.ok) {
+            return sendJson(res, 403, { ok: false, error: { code: gate.code, retry: 'safe', message: gate.message } });
+          }
+        }
+        const out = await extHub.openTab(
+          url,
+          {
+            instanceId: body.instanceId || null,
+            requireInstanceId: Boolean(body.requireInstanceId),
+            active: Boolean(body.active),
+            autoAcceptDialogs,
+          },
+          5000,
+        );
+        appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: out.target, ops: ['open_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });
+        return sendJson(res, 200, out);
+      }
+
+      // POST /close-tab (closes a managed tab inside the UACT TabGroup via uact-ext)
+      if (req.method === 'POST' && pathname === '/close-tab') {
+        const body = await readJsonBody(req);
+        if (!extHub) {
+          return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: 'Extension bridge not enabled' } });
+        }
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || parsed.kind !== 'ext') {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/close-tab requires ext:<instanceId>:<tabId>' } });
+        }
+        const forceBeforeUnload = Boolean(body.forceBeforeUnload);
+        if (forceBeforeUnload) {
+          const gate = checkExtCdpDualGate(env, parsed.instanceId);
+          if (!gate.ok) {
+            return sendJson(res, 403, { ok: false, error: { code: gate.code, retry: 'safe', message: gate.message } });
+          }
+        }
+        const deadlineMs = Date.now() + 7000;
+        try {
+          const out = await mutex.run(parsed.lockKey, async () => {
+            extCdpReadyTabs.delete(parsed.lockKey);
+            if (!forceBeforeUnload) {
+              await cdpBridge.detachUnlocked(parsed).catch(() => {});
+            } else if (cdpBridge?.sessions?.has(parsed.lockKey)) {
+              const s = cdpBridge.sessions.get(parsed.lockKey);
+              cdpBridge.sessions.delete(parsed.lockKey);
+              if (s) s.closed = true;
+            }
+            await extHub.closeTab(parsed.instanceId, parsed.tabId, { forceBeforeUnload }, 6000);
+            return { ok: true, target: parsed.raw, closed: true };
+          }, { deadlineMs });
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['close_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });
+          return sendJson(res, 200, out);
+        } catch (err) {
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['close_tab'], durationMs: Date.now() - t0, ok: false, errorCode: err?.code || 'internal_error' });
+          throw err;
+        }
+      }
+
+      // POST /ext-tab (controlled tab get/update/list for ext: targets inside UACT TabGroup)
+      if (req.method === 'POST' && pathname === '/ext-tab') {
+        const body = await readJsonBody(req);
+        if (!extHub) {
+          return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: 'Extension bridge not enabled' } });
+        }
+        const op = String(body.op || '');
+        if (op === 'list') {
+          const instanceId = typeof body.instanceId === 'string' ? body.instanceId.trim() : '';
+          if (!instanceId) {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_args', retry: 'safe', message: '/ext-tab list requires explicit instanceId' } });
+          }
+          const tabs = await extHub.listInstanceTabs(instanceId, 4000);
+          return sendJson(res, 200, { ok: true, instanceId, tabs });
+        }
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || parsed.kind !== 'ext') {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/ext-tab requires ext:<instanceId>:<tabId>' } });
+        }
+        if (op === 'get') {
+          const tab = await extHub.getTab(parsed.instanceId, parsed.tabId, 4000);
+          return sendJson(res, 200, { ok: true, target: parsed.raw, tab });
+        }
+        if (op === 'update') {
+          if (typeof body.active !== 'boolean') {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_args', retry: 'safe', message: '/ext-tab update requires boolean active' } });
+          }
+          const out = await extHub.updateTab(parsed.instanceId, parsed.tabId, { active: body.active }, 4000);
+          return sendJson(res, 200, { ok: true, target: parsed.raw, ...out });
+        }
+        return sendJson(res, 400, { ok: false, error: { code: 'invalid_args', retry: 'safe', message: `Unsupported /ext-tab op: ${op}` } });
+      }
+
+      // POST /ext-cdp (controlled zero-port CDP passthrough gated by UACT_ALLOW_EXT_CDP=1 + UACT_EXT_CDP_INSTANCES)
+      if (req.method === 'POST' && pathname === '/ext-cdp') {
+        const body = await readJsonBody(req, EXT_CDP_MAX_BODY_BYTES);
+        if (!extHub) {
+          return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: 'Extension bridge not enabled' } });
+        }
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || parsed.kind !== 'ext') {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/ext-cdp requires ext:<instanceId>:<tabId>' } });
+        }
+        const gate = checkExtCdpDualGate(env, parsed.instanceId);
+        if (!gate.ok) {
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [String(body.method || '?')], durationMs: Date.now() - t0, ok: false, errorCode: gate.code });
+          return sendJson(res, 403, { ok: false, error: { code: gate.code, retry: 'safe', message: gate.message } });
+        }
+        const method = String(body.method || '');
+        if (!EXT_CDP_ALLOWED_METHODS.has(method)) {
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method || '?'], durationMs: Date.now() - t0, ok: false, errorCode: 'cdp_method_forbidden' });
+          return sendJson(res, 403, { ok: false, error: { code: 'cdp_method_forbidden', retry: 'safe', message: `CDP method "${method}" is not allowed on /ext-cdp` } });
+        }
+        let params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? { ...body.params } : {};
+        if (method === 'Page.captureScreenshot') {
+          const safeParams = {};
+          if (typeof params.format === 'string') safeParams.format = params.format;
+          if (typeof params.quality === 'number') safeParams.quality = params.quality;
+          if (typeof params.fromSurface === 'boolean') safeParams.fromSurface = params.fromSurface;
+          params = safeParams;
+        }
+        if (method === 'DOM.setFileInputFiles') {
+          const check = validateUploadFiles(params.files, env);
+          if (!check.ok) {
+            appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method], durationMs: Date.now() - t0, ok: false, errorCode: check.code });
+            return sendJson(res, 403, { ok: false, error: { code: check.code, retry: 'safe', message: check.message } });
+          }
+          params.files = check.files;
+        }
+        const reqTimeout = Number.isInteger(body.timeoutMs)
+          ? Math.min(MAX_TIMEOUT_MS, Math.max(1000, body.timeoutMs))
+          : 30_000;
+        const deadlineMs = Date.now() + reqTimeout;
+
+        try {
+          const result = await mutex.run(parsed.lockKey, async (ctx) => {
+            const ensureAttachedLight = async () => {
+              if (extCdpReadyTabs.has(parsed.lockKey)) return;
+              const attachBudget = Math.min(5000, Math.max(1500, ctx.remainingMs()));
+              await extHub.attachTab(parsed.instanceId, parsed.tabId, attachBudget);
+              await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Page.enable', {}, null, Math.min(3000, attachBudget)).catch(() => {});
+              await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, null, Math.min(3000, attachBudget)).catch(() => {});
+              extCdpReadyTabs.add(parsed.lockKey);
+            };
+
+            if (method === 'Runtime.evaluate' || method === 'Page.captureScreenshot') {
+              const liveTab = await extHub.getTab(parsed.instanceId, parsed.tabId, Math.min(3000, Math.max(1000, ctx.remainingMs())));
+              if (isForbiddenUrl(liveTab?.url, env).forbidden || isForbiddenUrl(liveTab?.pendingUrl, env).forbidden) {
+                extCdpReadyTabs.delete(parsed.lockKey);
+                const err = new Error(`Blocked ${method} on forbidden domain`);
+                err.code = 'url_forbidden';
+                err.status = 403;
+                throw err;
+              }
+            }
+
+            await ensureAttachedLight();
+            try {
+              return await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, method, params, null, Math.max(1000, ctx.remainingMs()));
+            } catch (cmdErr) {
+              const msg = cmdErr?.message || '';
+              if (/not attached|debugger is not attached|no target with given id/i.test(msg)) {
+                extCdpReadyTabs.delete(parsed.lockKey);
+                await ensureAttachedLight();
+                return await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, method, params, null, Math.max(1000, ctx.remainingMs()));
+              }
+              throw cmdErr;
+            }
+          }, { deadlineMs });
+
+          if (method === 'Page.captureScreenshot' && typeof result?.data === 'string' && result.data.length > EXT_CDP_MAX_SCREENSHOT_BYTES) {
+            appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method], durationMs: Date.now() - t0, ok: false, errorCode: 'payload_too_large' });
+            return sendJson(res, 413, { ok: false, error: { code: 'payload_too_large', retry: 'safe', message: `Screenshot base64 exceeds ${EXT_CDP_MAX_SCREENSHOT_BYTES} bytes` } });
+          }
+
+          const respBytes = method === 'Page.captureScreenshot' ? (result?.data?.length || 0) : Buffer.byteLength(JSON.stringify(result || {}), 'utf8');
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method], responseBytes: respBytes, durationMs: Date.now() - t0, ok: true, errorCode: null });
+          return sendJson(res, 200, { ok: true, target: parsed.raw, result: result || {} });
+        } catch (err) {
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method], durationMs: Date.now() - t0, ok: false, errorCode: err?.code || 'internal_error' });
+          throw err;
+        }
+      }
+
+      // POST /detach (explicitly detach chrome.debugger from an ext: or cdp: target)
+      if (req.method === 'POST' && pathname === '/detach') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/detach requires ext:<instanceId>:<tabId> or cdp:<port>:<targetId>' } });
+        }
+        const deadlineMs = Date.now() + 5000;
+        const out = await mutex.run(parsed.lockKey, () => {
+          if (parsed.kind === 'ext') extCdpReadyTabs.delete(parsed.lockKey);
+          return cdpBridge.detachUnlocked(parsed);
+        }, { deadlineMs });
+        return sendJson(res, 200, out);
+      }
+
+      // GET /targets
+      if (req.method === 'GET' && pathname === '/targets') {
+        const deadlineMs = Date.now() + DEFAULT_TIMEOUT_MS;
+        const portsRaw = urlObj.searchParams.get('ports') || env.UACT_DEFAULT_SCAN_PORTS || '';
+        const noExt = urlObj.searchParams.get('noExt') === 'true';
+        const ports = portsRaw
+          ? portsRaw.split(',').map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isInteger(n))
+          : [];
+        for (const p of ports) {
+          const check = isCdpPortAllowed(p, env);
+          if (!check.allowed) {
+            return sendJson(res, 403, { ok: false, error: { code: check.code, retry: 'safe', message: check.message } });
+          }
+        }
+
+        const winFilter = {
+          app: urlObj.searchParams.get('app') || undefined,
+          pid: urlObj.searchParams.get('pid') ? Number.parseInt(urlObj.searchParams.get('pid'), 10) : undefined,
+          onScreenOnly: urlObj.searchParams.get('onScreenOnly') === 'true',
+          session: urlObj.searchParams.get('session') || undefined,
+        };
+
+        const [windows, extPages, pages] = await Promise.all([
+          cuaBridge && cuaBridge.enabled
+            ? mutex.run('cua:desktop', (ctx) => cuaBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
+            : Promise.resolve([]),
+          extHub && !noExt ? extHub.listAllTabs(3000) : Promise.resolve([]),
+          cdpBridge && ports.length > 0 ? cdpBridge.listPagesOnPorts(ports, 3000) : Promise.resolve([]),
+        ]);
+
+        return sendJson(res, 200, { ok: true, windows, extPages, pages });
+      }
+
+      // POST /snap | /act | /eval | /upload
+      if (req.method === 'POST' && ['/snap', '/act', '/eval', '/upload'].includes(pathname)) {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok) {
+          return sendJson(res, 400, { ok: false, error: { code: parsed.code, retry: 'safe', message: parsed.message } });
+        }
+
+        const isBrowser = isBrowserTargetKind(parsed.kind);
+        if ((pathname === '/eval' || pathname === '/upload') && !isBrowser) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: { code: 'invalid_target', retry: 'safe', message: `${pathname} only supports ext:<instanceId>:<tabId> or cdp:<port>:<targetId> targets` },
+          });
+        }
+        if (pathname === '/snap' && parsed.kind === 'win_launch') {
+          return sendJson(res, 400, {
+            ok: false,
+            error: { code: 'invalid_target', retry: 'safe', message: '/snap requires win:<pid>:<window_id>, ext:<instanceId>:<tabId>, or cdp:<port>:<targetId>' },
+          });
+        }
+        if (parsed.kind === 'cdp') {
+          const portCheck = isCdpPortAllowed(parsed.port, env);
+          if (!portCheck.allowed) {
+            return sendJson(res, 403, { ok: false, error: { code: portCheck.code, retry: 'safe', message: portCheck.message } });
+          }
+        }
+
+        const reqTimeout = Math.min(
+          MAX_TIMEOUT_MS,
+          Math.max(1000, Number.isInteger(body.timeoutMs) ? body.timeoutMs : DEFAULT_TIMEOUT_MS),
+        );
+        const deadlineMs = Date.now() + reqTimeout;
+
+        let ops = [pathname.slice(1)];
+        if (pathname === '/act') {
+          ops = Array.isArray(body.steps) ? body.steps.map((s) => s?.op || '?') : [];
+        }
+        const auditMeta = pathname === '/snap' ? null : { target: parsed.raw, ops };
+
+        try {
+          const result = await mutex.run(
+            parsed.lockKey,
+            async (ctx) => {
+              if (pathname === '/snap') {
+                return parsed.kind === 'win'
+                  ? cuaBridge.snapWindowUnlocked(parsed, body, ctx)
+                  : cdpBridge.snapUnlocked(parsed, body, ctx);
+              }
+              if (pathname === '/act') {
+                return isBrowser
+                  ? cdpBridge.actUnlocked(parsed, body, ctx)
+                  : cuaBridge.actUnlocked(parsed, body, ctx);
+              }
+              if (pathname === '/eval') {
+                return cdpBridge.evalUnlocked(parsed, body, ctx);
+              }
+              if (pathname === '/upload') {
+                return cdpBridge.uploadUnlocked(parsed, body, ctx);
+              }
+            },
+            { deadlineMs },
+          );
+
+          if (auditMeta) {
+            appendAudit(auditFile, {
+              ts: new Date().toISOString(),
+              route: pathname,
+              target: auditMeta.target,
+              ops: auditMeta.ops,
+              durationMs: Date.now() - t0,
+              ok: Boolean(result?.ok),
+              errorCode: result?.error?.code || null,
+            });
+          }
+          const httpStatus = result?.ok === false ? 422 : 200;
+          return sendJson(res, httpStatus, result);
+        } catch (err) {
+          return handleErr(err, auditMeta);
+        }
+      }
+
+      return sendJson(res, 404, { ok: false, error: { code: 'not_found', retry: 'safe', message: `Unknown route: ${req.method} ${pathname}` } });
+    } catch (err) {
+      return handleErr(err);
+    }
+  });
+
+  // Mount RFC 6455 WebSocket upgrade handler strictly on /ext with pinned Extension Origin
+  if (extHub) {
+    attachUpgradeHandler(server, {
+      expectedPath: '/ext',
+      getExpectedHost: () => {
+        const p = boundPort ?? server.address()?.port;
+        return p ? `127.0.0.1:${p}` : '';
+      },
+      allowedOrigins: allowedExtOrigins,
+      maxUnauthConnections: 8,
+      preAuthMaxBytes: 4096,
+      onConnection: (conn, meta) => extHub.handleIncomingWs(conn, meta),
+    });
+  }
+
+  server.setBoundPort = (p) => { boundPort = p; };
+  return { server, token, extToken };
+}
+
+async function isExistingGatewayAlive(gatewayFile) {
+  if (!fs.existsSync(gatewayFile)) return null;
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(gatewayFile, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!info || !Number.isInteger(info.pid) || !Number.isInteger(info.port) || typeof info.token !== 'string') {
+    return null;
+  }
+  try {
+    process.kill(info.pid, 0);
+  } catch {
+    return null;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const res = await fetch(`http://127.0.0.1:${info.port}/health`, {
+      headers: { Authorization: `Bearer ${info.token}` },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (j && j.ok && j.pid === info.pid) return info;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+function writeAtomicJsonStrict(targetFile, payload, { retries = 5, hardenDir = false } = {}) {
+  const dir = path.dirname(targetFile);
+  fs.mkdirSync(dir, { recursive: true });
+  const json = JSON.stringify(payload, null, 2);
+  let lastErr = null;
+
+  for (let i = 0; i < retries; i++) {
+    const tmpFile = path.join(dir, `.${path.basename(targetFile)}.${process.pid}.${i}.tmp`);
+    try {
+      fs.writeFileSync(tmpFile, json, 'utf8');
+      fs.renameSync(tmpFile, targetFile);
+      if (hardenDir) hardenPathBestEffort(dir, { isDir: true });
+      hardenPathBestEffort(targetFile, { isDir: false });
+      return;
+    } catch (err) {
+      lastErr = err;
+      try { fs.unlinkSync(tmpFile); } catch {}
+      // Synchronous brief backoff (40ms) before retry
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+    }
+  }
+  throw new Error(`Failed atomic write of ${targetFile} after ${retries} attempts: ${lastErr?.message || lastErr}`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const browserOnly = args.includes('--browser-only');
+  let port = Number.parseInt(process.env.UACT_PORT || String(DEFAULT_PORT), 10);
+  const portIdx = args.indexOf('--port');
+  if (portIdx >= 0 && args[portIdx + 1]) {
+    port = Number.parseInt(args[portIdx + 1], 10);
+  }
+  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined);
+  const extConfigFile = getExtConfigPath(process.env);
+  fs.mkdirSync(rt.dir, { recursive: true });
+
+  const log = (msg) => {
+    const line = `[${new Date().toISOString()}] ${msg}\n`;
+    try { fs.appendFileSync(rt.daemonLog, line, 'utf8'); } catch {}
+    if (process.stderr.writable) process.stderr.write(line);
+  };
+
+  const alive = await isExistingGatewayAlive(rt.gatewayFile);
+  if (alive) {
+    log(`uactd already running on 127.0.0.1:${alive.port} (pid=${alive.pid})`);
+    process.exit(0);
+  }
+
+  const integrityLevel = await detectIntegrityLevel();
+  const cuaBridge = new CuaBridge({ env: process.env, enabled: !browserOnly });
+  const token = crypto.randomBytes(32).toString('hex');
+  const extToken = crypto.randomBytes(32).toString('hex');
+  const extHub = new ExtHub({ extToken, env: process.env });
+  const cdpBridge = new CdpBridge({ env: process.env, extHub });
+
+  if (!browserOnly) {
+    try {
+      const st = await cuaBridge.start();
+      log(`cua-driver ready (version=${st.version}, epoch=${st.driverEpoch})`);
+    } catch (err) {
+      log(`cua-driver startup failed: ${err.code || 'err'} - ${err.message}. Hint: run "uact daemon start --browser-only" if you only need browser automation, or set UACT_CUA_EXE.`);
+      await cuaBridge.stop().catch(() => {});
+      cdpBridge.closeAll();
+      extHub.closeAll();
+      process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
+    }
+  }
+
+  let shuttingDown = false;
+  const cleanupTokenFiles = () => {
+    try {
+      if (fs.existsSync(rt.gatewayFile)) {
+        const cur = JSON.parse(fs.readFileSync(rt.gatewayFile, 'utf8'));
+        if (cur && cur.pid === process.pid && cur.token === token) {
+          fs.unlinkSync(rt.gatewayFile);
+        }
+      }
+    } catch {}
+    // Remove extToken file on shutdown so no stale token lingers while port is unbound
+    try {
+      if (fs.existsSync(extConfigFile)) {
+        const cur = JSON.parse(fs.readFileSync(extConfigFile, 'utf8'));
+        if (cur && cur.pid === process.pid && cur.extToken === extToken) {
+          fs.unlinkSync(extConfigFile);
+        }
+      }
+    } catch {}
+  };
+
+  const shutdown = async (reason) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`uactd shutting down (${reason})`);
+    const forceExitTimer = setTimeout(() => {
+      log('uactd shutdown forced exit after 6000ms timeout');
+      process.exit(0);
+    }, 6000);
+    forceExitTimer.unref?.();
+    cleanupTokenFiles();
+    // B1: Close active CDP / Extension WebSocket connections BEFORE server.close() so upgraded sockets never hang shutdown!
+    cdpBridge.closeAll();
+    extHub.closeAll();
+    server.closeAllConnections?.();
+    await Promise.allSettled([
+      new Promise((resolve) => server.close(() => resolve())),
+      cuaBridge.stop().catch(() => {}),
+    ]);
+    clearTimeout(forceExitTimer);
+    log('uactd shutdown clean exit');
+    process.exit(0);
+  };
+
+  const { server } = createGatewayServer({
+    token,
+    extToken,
+    env: process.env,
+    cuaBridge,
+    cdpBridge,
+    extHub,
+    auditFile: rt.auditFile,
+    integrityLevel,
+    onShutdownRequest: () => shutdown('POST /shutdown'),
+  });
+
+  // Bind & listen FIRST; only publish tokens AFTER bind succeeds
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      server.setBoundPort(server.address().port);
+      resolve();
+    });
+  });
+
+  const actualPort = server.address().port;
+  const activeExtId = getPinnedExtId(process.env);
+  try {
+    writeAtomicJsonStrict(
+      rt.gatewayFile,
+      {
+        pid: process.pid,
+        port: actualPort,
+        token,
+        startedAt: new Date().toISOString(),
+        browserOnly,
+        integrityLevel,
+        cuaVersion: cuaBridge.serverVersion,
+      },
+      { retries: 5, hardenDir: true },
+    );
+    // Only harden config.local.json file ACL — never strip inheritance on ext/ directory
+    writeAtomicJsonStrict(
+      extConfigFile,
+      {
+        pid: process.pid,
+        port: actualPort,
+        extToken,
+        extId: activeExtId,
+        forbiddenHosts: getForbiddenUrlHosts(process.env),
+        updatedAt: new Date().toISOString(),
+      },
+      { retries: 5, hardenDir: false },
+    );
+  } catch (err) {
+    // Never stay up with stale/split-brain token file
+    log(`FATAL token publish failed: ${err.message}`);
+    await shutdown('token_publish_failed');
+    return;
+  }
+
+  log(`uactd listening on http://127.0.0.1:${actualPort} (pid=${process.pid}, integrity=${integrityLevel}, browserOnly=${browserOnly}, extId=${activeExtId})`);
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+  process.on('unhandledRejection', (reason) => {
+    log(`WARN unhandledRejection caught: ${reason?.stack || reason}`);
+  });
+}
+
+const isEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isEntry) {
+  main().catch((err) => {
+    process.stderr.write(`uactd fatal: ${err?.stack || err}\n`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,786 @@
+#!/usr/bin/env node
+import cp from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PORT,
+  EXIT_CODES,
+  errorCodeToExitCode,
+  getRuntimePaths,
+} from './lib/config.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const UACTD_PATH = path.join(__dirname, 'uactd.mjs');
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function readStdinText() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function readGatewayInfo() {
+  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined);
+  if (!fs.existsSync(rt.gatewayFile)) {
+    return { ok: false, code: 'unreachable', message: `Gateway not running (${rt.gatewayFile} not found). Run: node uact.mjs daemon start` };
+  }
+  try {
+    const info = JSON.parse(fs.readFileSync(rt.gatewayFile, 'utf8'));
+    if (!info || !info.port || !info.token) {
+      return { ok: false, code: 'token_unreadable', message: `Malformed gateway metadata: ${rt.gatewayFile}` };
+    }
+    return { ok: true, info, rt };
+  } catch (err) {
+    return { ok: false, code: 'token_unreadable', message: `Cannot read gateway token file (${rt.gatewayFile}): ${err.message}` };
+  }
+}
+
+async function apiCall(method, route, body = null, { timeoutMs = 30_000 } = {}) {
+  const gw = readGatewayInfo();
+  if (!gw.ok) {
+    return { ok: false, status: 0, data: { ok: false, error: { code: gw.code, message: gw.message } } };
+  }
+  const { port, token } = gw.info;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const opts = {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== null ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+      },
+      signal: ctrl.signal,
+    };
+    if (body !== null) opts.body = JSON.stringify(body);
+    const res = await fetch(`http://127.0.0.1:${port}${route}`, opts);
+    const data = await res.json().catch(() => ({ ok: false, error: { code: 'invalid_response', message: `HTTP ${res.status}` } }));
+    return { ok: res.ok && data?.ok !== false, status: res.status, data };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      data: {
+        ok: false,
+        error: {
+          code: isAbort ? 'outcome_unknown' : 'unreachable',
+          retry: isAbort ? 'unsafe' : 'safe',
+          message: isAbort ? `CLI timed out waiting for gateway (${timeoutMs}ms)` : `Cannot reach gateway on 127.0.0.1:${port}: ${err.message}`,
+        },
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'human',
+  'foreground',
+  'observe',
+  'stdin',
+  'isolated',
+  'allow-main-eval',
+  'no-await',
+  'no-ext',
+  'on-screen',
+  'minimized',
+  'browser-only',
+  'tail',
+  'forms',
+  'no-snap',
+  'help',
+]);
+
+const ALLOWED_FLAGS_BY_CMD = {
+  daemon: new Set(['port', 'browser-only', 'json']),
+  health: new Set(['json']),
+  targets: new Set(['ports', 'no-ext', 'app', 'pid', 'on-screen', 'session', 'json']),
+  'open-tab': new Set(['instance', 'json']),
+  'close-tab': new Set(['json']),
+  detach: new Set(['json']),
+  snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
+  shot: new Set(['session', 'timeout', 'json']),
+  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'foreground', 'observe', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
+  click: new Set(['selector', 'human', 'foreground', 'observe', 'json']),
+  fill: new Set(['selector', 'human', 'foreground', 'observe', 'json']),
+  key: new Set(['human', 'foreground', 'observe', 'json']),
+  press: new Set(['human', 'foreground', 'observe', 'json']),
+  hotkey: new Set(['human', 'foreground', 'observe', 'json']),
+  eval: new Set(['expr', 'stdin', 'isolated', 'allow-main-eval', 'no-await', 'json']),
+  upload: new Set(['ref', 'selector', 'trigger-ref', 'trigger-selector', 'files', 'human', 'json']),
+  launch: new Set(['minimized', 'json']),
+  kill: new Set(['json']),
+};
+
+function parseFlags(argv) {
+  const pos = [];
+  const flags = {};
+  const missingValueFlags = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--') {
+      pos.push(...argv.slice(i + 1));
+      break;
+    }
+    if (tok === '-h') {
+      flags.help = true;
+      continue;
+    }
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      if (eq > 0) {
+        const key = tok.slice(2, eq);
+        const val = tok.slice(eq + 1);
+        flags[key] = BOOLEAN_FLAGS.has(key) ? (val !== 'false' && val !== '0') : val;
+      } else {
+        const key = tok.slice(2);
+        const next = argv[i + 1];
+        if (key === 'files') {
+          const list = [];
+          while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+            list.push(argv[++i]);
+          }
+          flags.files = list;
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+        } else if (next !== undefined && !next.startsWith('--')) {
+          flags[key] = next;
+          i++;
+        } else {
+          missingValueFlags.push(key);
+        }
+      }
+    } else {
+      pos.push(tok);
+    }
+  }
+  return { pos, flags, missingValueFlags };
+}
+
+function assertAllowedFlags(cmd, flags, missingValueFlags, asJson) {
+  const allowed = ALLOWED_FLAGS_BY_CMD[cmd];
+  if (!allowed) return;
+  const allKeys = [...Object.keys(flags), ...missingValueFlags];
+  const unknown = allKeys.filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    failAndExit(
+      {
+        ok: false,
+        error: {
+          code: 'invalid_args',
+          message: `Unknown flag(s) for "${cmd}": ${unknown.map((k) => `--${k}`).join(', ')}. Allowed: ${[...allowed].map((k) => `--${k}`).join(', ')}`,
+        },
+      },
+      400,
+      asJson,
+    );
+  }
+  if (missingValueFlags.length > 0) {
+    failAndExit(
+      {
+        ok: false,
+        error: {
+          code: 'invalid_args',
+          message: `Flag(s) require a value: ${missingValueFlags.map((k) => `--${k}`).join(', ')}`,
+        },
+      },
+      400,
+      asJson,
+    );
+  }
+}
+
+function printOutput(data, { asJson = false, formatter = null } = {}) {
+  if (asJson || !formatter) {
+    process.stdout.write(JSON.stringify(data, null, asJson ? 2 : 0) + '\n');
+  } else {
+    process.stdout.write(formatter(data) + '\n');
+  }
+}
+
+function failAndExit(data, status = 0, asJson = false) {
+  const err = data?.error || { code: 'unknown', message: JSON.stringify(data) };
+  if (asJson) {
+    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  } else {
+    const fsInfo = data?.failedStep || err?.details?.failedStep;
+    const stepTag = fsInfo
+      ? ` [step #${fsInfo.index} op=${fsInfo.op}${fsInfo.ref ? ` ref=${fsInfo.ref}` : ''}${fsInfo.selector ? ` selector=${fsInfo.selector}` : ''}]`
+      : '';
+    process.stderr.write(`[uact:${err.code || 'error'}]${stepTag} ${err.message || 'failed'}${err.retry ? ` (retry=${err.retry})` : ''}\n`);
+  }
+  process.exit(errorCodeToExitCode(err.code, status));
+}
+
+async function handleDaemon(sub, flags) {
+  const asJson = Boolean(flags.json);
+  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined);
+
+  if (sub === 'status') {
+    const res = await apiCall('GET', '/health', null, { timeoutMs: 3000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) =>
+        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
+    });
+    return;
+  }
+
+  if (sub === 'stop') {
+    const gw = readGatewayInfo();
+    if (!gw.ok) {
+      printOutput({ ok: true, alreadyStopped: true }, { asJson, formatter: () => 'uactd is not running.' });
+      return;
+    }
+    const res = await apiCall('POST', '/shutdown', {}, { timeoutMs: 5000 });
+    const pid = gw.info.pid;
+    let exited = false;
+    for (let i = 0; i < 75; i++) {
+      await sleep(100);
+      try { process.kill(pid, 0); } catch { exited = true; break; }
+    }
+    if (!exited) {
+      return failAndExit(
+        { ok: false, error: { code: 'shutdown_timeout', message: `uactd (pid=${pid}) did not exit within 7.5s after /shutdown` } },
+        504,
+        asJson,
+      );
+    }
+    printOutput({ ok: true, stoppedPid: pid, shutdownResp: res.data }, { asJson, formatter: () => `uactd stopped (pid=${pid})` });
+    return;
+  }
+
+  if (sub === 'start' || sub === 'restart') {
+    if (sub === 'restart') {
+      await handleDaemon('stop', { json: true }).catch(() => {});
+    } else {
+      const existing = await apiCall('GET', '/health', null, { timeoutMs: 2000 });
+      if (existing.ok) {
+        printOutput(existing.data, {
+          asJson,
+          formatter: (d) => `uactd already running pid=${d.pid} port=${d.port}`,
+        });
+        return;
+      }
+    }
+
+    const spawnArgs = [UACTD_PATH];
+    if (flags.port) spawnArgs.push('--port', String(flags.port));
+    if (flags['browser-only']) spawnArgs.push('--browser-only');
+
+    fs.mkdirSync(rt.dir, { recursive: true });
+    const child = cp.spawn(process.execPath, spawnArgs, {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...(flags.port ? { UACT_PORT: String(flags.port) } : {}) },
+    });
+    child.unref();
+
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      await sleep(200);
+      const res = await apiCall('GET', '/health', null, { timeoutMs: 1500 });
+      if (res.ok && res.data?.pid === child.pid) {
+        printOutput(res.data, {
+          asJson,
+          formatter: (d) =>
+            `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) extId=${d.ext?.extId || '?'}`,
+        });
+        return;
+      }
+      let stillAlive = true;
+      try { process.kill(child.pid, 0); } catch { stillAlive = false; }
+      if (!stillAlive) {
+        let logTail = '';
+        try {
+          const lines = fs.readFileSync(rt.daemonLog, 'utf8').trim().split(/\r?\n/);
+          logTail = lines.slice(-4).join(' | ');
+        } catch {}
+        const isIso = /isolated_desktop|0xC0000142/i.test(logTail);
+        failAndExit(
+          {
+            ok: false,
+            error: {
+              code: isIso ? 'isolated_desktop' : 'cua_down',
+              message: `uactd exited early during startup. ${logTail}`,
+            },
+          },
+          503,
+          asJson,
+        );
+      }
+    }
+
+    failAndExit(
+      { ok: false, error: { code: 'unreachable', message: 'Timed out waiting for uactd to become healthy' } },
+      0,
+      asJson,
+    );
+    return;
+  }
+
+  failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown daemon subcommand: ${sub}` } }, 400, asJson);
+}
+
+function usage() {
+  return `uact v2 — Unified Desktop (cua-driver) + Zero-Port Chrome Extension (uact-ext) + Raw CDP thin CLI
+Usage (recommended: node uact.mjs ...):
+  uact health [--json]
+  uact targets [--ports 9222,9332] [--no-ext] [--app <name>] [--pid <n>] [--on-screen] [--json]
+  uact open-tab <httpUrl> [--instance <id>] [--json]
+  uact close-tab <extTarget> [--json]
+  uact detach <extTarget|cdpTarget> [--json]
+  uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--json]
+  uact shot <target> [outPath] [--json]
+  uact key|press <target> <key> [--human] [--observe] [--json]
+  uact hotkey <target> <Control+a|...> [--human] [--observe] [--json]
+  uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--delay-ms <n>] [--json]
+  uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
+  uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
+  uact click <target> <refOrToken> [--selector <css>] [--human] [--foreground] [--observe] [--json]
+  uact fill <target> <refOrToken> <value> [--selector <css>] [--human] [--observe] [--json]
+  uact launch <app> [--minimized] [--json]
+  uact kill <pid> [--json]
+  uact daemon start|stop|status|restart [--port ${DEFAULT_PORT}] [--browser-only] [--json]
+
+Browser --steps ops (for "uact act <ext|cdp> --steps '<json>'"):
+  {"op":"click","ref":"..."} | {"op":"fill","ref":"...","value":"..."} | {"op":"type","text":"..."}
+  {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText")
+  {"op":"navigate","url":"https://..."} | {"op":"reload"} | {"op":"wait","ms":1000}
+  {"op":"wait_text","text":"已成功提交|Thank you","timeoutMs":10000} | {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
+  {"op":"key","key":"Enter"} | {"op":"hotkey","keys":["Control","a"]} | {"op":"scroll","deltaY":500}
+Run "uact <command> --help" for per-command details.
+`;
+}
+
+const SUBCMD_HELP = {
+  act: `Usage: uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--delay-ms <n>] [--timeout <n>] [--json]
+
+Browser (ext:/cdp:) step ops:
+  click:     {"op":"click","ref":"<ref>"} | {"op":"click","selector":"<css>"} | {"op":"click","x":120,"y":80}
+  fill:      {"op":"fill","ref":"<ref>","value":"..."} (works on input, textarea, select, and contenteditable)
+  type:      {"op":"type","text":"..."}
+  dialog:    {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText":"...")
+  navigate:  {"op":"navigate","url":"https://...","waitUntil":"load"|"domcontentloaded"}
+  reload:    {"op":"reload"}
+  key:       {"op":"key","key":"Enter"|"Escape"|"Tab"|...}
+  hotkey:    {"op":"hotkey","keys":["Control","a"]}
+  scroll:    {"op":"scroll","deltaY":500}
+  wait:      {"op":"wait","ms":1000}
+  wait_text: {"op":"wait_text","text":"已成功提交|Thank you","failText":"Field is Required|必填","timeoutMs":10000}
+  wait_gone: {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
+
+Desktop (win:) step ops:
+  click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill
+Tip: In PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
+`,
+  eval: `Usage: uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
+Note: ext: targets default to safe isolated-world eval (zero Runtime.enable). Do NOT pass --allow-main-eval for normal DOM reads or window.close().
+`,
+  upload: `Usage: uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
+Tip: Use --trigger-ref on visible upload buttons (even with pointer-events:none labels) to intercept hidden <input type="file"> pickers without OS dialogs.
+`,
+  snap: `Usage: uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max-elements <n>|--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--timeout <n>] [--json]
+Note: Use --forms to keep ONLY interactive form controls/labels (huge token saver); --frame iframe/main/0/1/<substr> filters frames; --tail keeps latest N elements from bottom; --no-snap with --screenshot skips AX tree capture.
+`,
+  shot: `Usage: uact shot <target> [outPath] [--timeout <n>] [--json]
+Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png).
+`,
+  key: `Usage: uact key <target> <key> [--human] [--foreground] [--observe] [--json] (alias: press)
+Example: uact key ext:abc:123 Enter
+`,
+  press: `Usage: uact press <target> <key> [--human] [--foreground] [--observe] [--json] (alias for key)
+`,
+  hotkey: `Usage: uact hotkey <target> <k1+k2|k1 k2> [--human] [--foreground] [--observe] [--json]
+Example: uact hotkey ext:abc:123 Control+a
+`,
+  'close-tab': `Usage: uact close-tab <extTarget> [--json]
+Closes a managed tab inside the "UACT" TabGroup (detaches debugger first). Refuses ungrouped or user-canceled tabs.
+`,
+};
+
+function subcmdUsage(cmd) {
+  if (SUBCMD_HELP[cmd]) return SUBCMD_HELP[cmd];
+  const line = usage().split('\n').find((l) => l.trim().startsWith(`uact ${cmd} `));
+  return line ? `Usage:\n${line}\n` : usage();
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
+    process.stdout.write(usage());
+    process.exit(EXIT_CODES.OK);
+  }
+
+  const cmd = argv[0];
+  const { pos, flags, missingValueFlags } = parseFlags(argv.slice(1));
+  if (flags.help) {
+    process.stdout.write(subcmdUsage(cmd));
+    process.exit(EXIT_CODES.OK);
+  }
+  const asJson = Boolean(flags.json);
+  assertAllowedFlags(cmd, flags, missingValueFlags, asJson);
+
+  if (cmd === 'daemon') {
+    await handleDaemon(pos[0] || 'status', flags);
+    return;
+  }
+
+  if (cmd === 'health') {
+    const res = await apiCall('GET', '/health');
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const instTags = Array.isArray(d.ext?.instances) && d.ext.instances.length > 0
+          ? `[${d.ext.instances.map((x) => `${x.instanceId}${x.browser ? `:${x.browser}` : ''}`).join(',')}]`
+          : '';
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'},epoch=${d.cua?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'open-tab') {
+    const url = pos[0];
+    if (!url) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact open-tab <httpUrl>' } }, 400, asJson);
+    const res = await apiCall('POST', '/open-tab', { url, instanceId: flags.instance ? String(flags.instance) : null });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `OPENED ${d.target} (${d.url})` });
+    return;
+  }
+
+  if (cmd === 'close-tab') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact close-tab <extTarget>' } }, 400, asJson);
+    const res = await apiCall('POST', '/close-tab', { target });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `CLOSED ${d.target}` });
+    return;
+  }
+
+  if (cmd === 'detach') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact detach <target>' } }, 400, asJson);
+    const res = await apiCall('POST', '/detach', { target });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `DETACHED ${d.target}` });
+    return;
+  }
+
+  if (cmd === 'targets') {
+    const qs = new URLSearchParams();
+    if (flags.ports) qs.set('ports', String(flags.ports));
+    if (flags['no-ext']) qs.set('noExt', 'true');
+    if (flags.app) qs.set('app', String(flags.app));
+    if (flags.pid) qs.set('pid', String(flags.pid));
+    if (flags['on-screen']) qs.set('onScreenOnly', 'true');
+    if (flags.session) qs.set('session', String(flags.session));
+    const qStr = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await apiCall('GET', `/targets${qStr}`);
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const lines = [];
+        lines.push(`WINDOWS (${d.windows.length}):`);
+        for (const w of d.windows) {
+          lines.push(`  ${w.target}  ${JSON.stringify(w.title)}${w.onScreen ? '' : ' [off-screen]'}`);
+        }
+        const extPages = Array.isArray(d.extPages) ? d.extPages : [];
+        lines.push(`EXT_PAGES (${extPages.length}):`);
+        for (const p of extPages) {
+          lines.push(`  ${p.target}${p.browser ? ` [${p.browser}]` : ''}  ${JSON.stringify(p.title)}  ${p.url}${p.attached ? ' [attached]' : ''}`);
+        }
+        lines.push(`CDP_PAGES (${d.pages.length}):`);
+        for (const p of d.pages) {
+          lines.push(`  ${p.target}  ${JSON.stringify(p.title)}  ${p.url}`);
+        }
+        return lines.join('\n');
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'snap') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact snap <target>' } }, 400, asJson);
+    const body = { target };
+    if (flags.since) body.since = String(flags.since);
+    if (flags.query) body.query = String(flags.query);
+    const maxElRaw = flags['max-elements'] ?? flags.max ?? flags.limit;
+    if (maxElRaw !== undefined && maxElRaw !== true) body.maxElements = Number.parseInt(String(maxElRaw), 10);
+    if (flags.tail) body.tail = true;
+    if (flags.forms) body.forms = true;
+    if (flags.frame) body.frame = String(flags.frame);
+    if (flags['no-snap']) body.noSnap = true;
+    if (flags.screenshot) body.screenshotPath = path.resolve(String(flags.screenshot));
+    if (flags.session) body.session = String(flags.session);
+    if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
+    const res = await apiCall('POST', '/snap', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        if (d.noSnap) return `SHOT saved=${d.screenshotPath || '?'} bytes=${d.screenshotBytes ?? '?'}`;
+        return d.screenshotPath ? `${d.text}\nscreenshot=${d.screenshotPath} (${d.screenshotBytes ?? '?'} bytes)` : d.text;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'shot') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact shot <target> [outPath]' } }, 400, asJson);
+    const outPath = pos[1]
+      ? path.resolve(String(pos[1]))
+      : path.join(os.tmpdir(), `uact-shot-${Date.now()}.png`);
+    const isWin = target.startsWith('win:');
+    const body = isWin
+      ? { target, maxElements: 1, screenshotPath: outPath }
+      : { target, noSnap: true, screenshotPath: outPath };
+    if (flags.session) body.session = String(flags.session);
+    if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
+    const res = await apiCall('POST', '/snap', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => `SHOT saved=${d.screenshotPath || outPath} bytes=${d.screenshotBytes ?? '?'}`,
+    });
+    return;
+  }
+
+  if (cmd === 'key' || cmd === 'press' || cmd === 'hotkey') {
+    const target = pos[0];
+    if (!target || pos.length < 2) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Usage: uact ${cmd} <target> <key|k1+k2>` } }, 400, asJson);
+    }
+    const isWin = target.startsWith('win:');
+    let step;
+    if (cmd === 'hotkey') {
+      const keys = pos.length === 2 ? String(pos[1]).split('+').map((s) => s.trim()).filter(Boolean) : pos.slice(1).map((s) => String(s).trim()).filter(Boolean);
+      if (keys.length < 2) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'hotkey requires at least 2 keys (e.g. Control+a)' } }, 400, asJson);
+      }
+      step = { op: 'hotkey', keys };
+    } else {
+      const keyName = String(pos[1]);
+      step = isWin ? { op: 'press_key', key: keyName } : { op: 'key', key: keyName };
+    }
+    const body = {
+      target,
+      steps: [step],
+      human: Boolean(flags.human),
+      foreground: Boolean(flags.foreground),
+      observe: Boolean(flags.observe),
+    };
+    const res = await apiCall('POST', '/act', body);
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const warns = Array.isArray(d.results)
+          ? d.results.filter((r) => r?.warning).map((r) => `WARN(step ${r.index} ${r.op}): ${r.warning}`)
+          : [];
+        const head = warns.length > 0 ? `OK completed=${d.completedSteps}\n${warns.join('\n')}` : `OK completed=${d.completedSteps}`;
+        return d.observe ? `${head}\n---\n${d.observe}` : head;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'act') {
+    let body;
+    if (flags.stdin) {
+      const raw = await readStdinText();
+      try {
+        body = JSON.parse(raw);
+      } catch (e) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Invalid JSON on stdin: ${e.message}` } }, 400, asJson);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'stdin JSON body must be an object' } }, 400, asJson);
+      }
+      if (!body.target && pos[0]) body.target = pos[0];
+    } else {
+      const target = pos[0];
+      if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact act <target> --steps|--steps-file|--stdin' } }, 400, asJson);
+      let steps;
+      try {
+        if (flags['steps-file']) {
+          steps = JSON.parse(fs.readFileSync(String(flags['steps-file']), 'utf8'));
+        } else if (flags.steps) {
+          steps = JSON.parse(String(flags.steps));
+        } else {
+          return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Provide --steps, --steps-file, or --stdin' } }, 400, asJson);
+        }
+      } catch (e) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Failed parsing steps JSON: ${e.message}` } }, 400, asJson);
+      }
+      if (!steps || (!Array.isArray(steps) && !Array.isArray(steps.steps))) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'steps must be a JSON array or { steps: [...] } object' } }, 400, asJson);
+      }
+      body = { target, steps: Array.isArray(steps) ? steps : steps.steps };
+    }
+    if (flags.human) body.human = true;
+    if (flags.foreground) body.foreground = true;
+    if (flags.observe) body.observe = true;
+    if (flags['delay-ms']) body.delayMs = Number.parseInt(String(flags['delay-ms']), 10);
+    if (flags.session) body.session = String(flags.session);
+    if (flags.revision) body.uiTreeRevision = Number.parseInt(String(flags.revision), 10);
+    if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
+
+    const res = await apiCall('POST', '/act', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const head = d.pendingDialog
+          ? `${d.delivered ? 'DELIVERED' : 'PAUSED'} completed=${d.completedSteps} stoppedAt=${d.stoppedAt} pendingDialog=${d.pendingDialog.type}:${JSON.stringify(d.pendingDialog.message)}`
+          : `OK completed=${d.completedSteps}${d.verified === false ? ' (unverified)' : ''}`;
+        const warns = Array.isArray(d.results)
+          ? d.results.filter((r) => r?.warning).map((r) => `WARN(step ${r.index} ${r.op}): ${r.warning}`)
+          : [];
+        const withWarns = warns.length > 0 ? `${head}\n${warns.join('\n')}` : head;
+        return d.observe ? `${withWarns}\n---\n${d.observe}` : withWarns;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'click' || cmd === 'fill') {
+    const target = pos[0];
+    const refOrToken = pos[1];
+    const val = pos[2];
+    if (!target || (!refOrToken && !flags.selector)) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Usage: uact ${cmd} <target> <refOrToken> [value]` } }, 400, asJson);
+    }
+    const isWin = target.startsWith('win:');
+    let step;
+    if (cmd === 'click') {
+      if (isWin) {
+        step = { op: 'click', elementToken: refOrToken };
+      } else {
+        step = flags.selector ? { op: 'click', selector: String(flags.selector) } : { op: 'click', ref: refOrToken };
+      }
+    } else {
+      const effectiveVal = flags.selector && val === undefined ? refOrToken : val;
+      if (effectiveVal === undefined) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'fill requires <value>' } }, 400, asJson);
+      }
+      if (isWin) {
+        step = { op: 'set_value', elementToken: refOrToken, value: String(effectiveVal) };
+      } else {
+        step = flags.selector
+          ? { op: 'fill', selector: String(flags.selector), value: String(effectiveVal) }
+          : { op: 'fill', ref: refOrToken, value: String(effectiveVal) };
+      }
+    }
+    const body = {
+      target,
+      steps: [step],
+      human: Boolean(flags.human),
+      foreground: Boolean(flags.foreground),
+      observe: Boolean(flags.observe),
+    };
+    const res = await apiCall('POST', '/act', body);
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const warns = Array.isArray(d.results)
+          ? d.results.filter((r) => r?.warning).map((r) => `WARN(step ${r.index} ${r.op}): ${r.warning}`)
+          : [];
+        const head = warns.length > 0 ? `OK completed=${d.completedSteps}\n${warns.join('\n')}` : `OK completed=${d.completedSteps}`;
+        return d.observe ? `${head}\n---\n${d.observe}` : head;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'launch') {
+    const app = pos[0];
+    if (!app) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact launch <app>' } }, 400, asJson);
+    const res = await apiCall('POST', '/act', {
+      target: 'win:launch',
+      steps: [{ op: 'launch', app, startMinimized: Boolean(flags.minimized) }],
+    });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        const r0 = d.results?.[0];
+        return `LAUNCHED target=${r0?.target || '?'} pid=${r0?.pid || '?'} windowId=${r0?.windowId || '?'}`;
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'kill') {
+    const pid = Number.parseInt(pos[0], 10);
+    if (!Number.isInteger(pid)) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact kill <pid>' } }, 400, asJson);
+    const res = await apiCall('POST', '/act', { target: 'win:launch', steps: [{ op: 'kill', pid }] });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: () => `KILLED pid=${pid}` });
+    return;
+  }
+
+  if (cmd === 'eval') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact eval <target> --expr <js>|--stdin' } }, 400, asJson);
+    let expression = pos[1];
+    if (flags.stdin) expression = await readStdinText();
+    else if (flags.expr) expression = String(flags.expr);
+    if (!expression) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Provide --expr or --stdin' } }, 400, asJson);
+    const res = await apiCall('POST', '/eval', {
+      target,
+      expression,
+      isolated: Boolean(flags.isolated),
+      allowMainWorld: Boolean(flags['allow-main-eval']),
+      awaitPromise: !flags['no-await'],
+    });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => (d.truncated ? d.valuePreview : JSON.stringify(d.value)),
+    });
+    return;
+  }
+
+  if (cmd === 'upload') {
+    const target = pos[0];
+    const files = Array.isArray(flags.files) ? flags.files : [];
+    if (!target || files.length === 0) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact upload <target> (--ref|--selector|--trigger-ref|--trigger-selector) --files <p1>...' } }, 400, asJson);
+    }
+    const body = { target, files, human: Boolean(flags.human) };
+    if (flags.ref) body.ref = String(flags.ref);
+    if (flags.selector) body.selector = String(flags.selector);
+    if (flags['trigger-ref']) body.triggerRef = String(flags['trigger-ref']);
+    if (flags['trigger-selector']) body.triggerSelector = String(flags['trigger-selector']);
+    const res = await apiCall('POST', '/upload', body);
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `UPLOADED (${d.mode}) ${d.files.length} file(s)` });
+    return;
+  }
+
+  failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown command: ${cmd}` } }, 400, asJson);
+}
+
+main().catch((err) => {
+  process.stderr.write(`[uact:fatal] ${err?.message || err}\n`);
+  process.exit(1);
+});

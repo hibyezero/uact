@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "UACT Local Bridge",
+  "version": "0.2.0",
+  "minimum_chrome_version": "125",
+  "description": "Zero-port local browser bridge for UACT (scoped strictly to the UACT TabGroup).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoh50j4BSyPAqDJVmOXQYX3kGPYvHlO5SIro4KgUnbt7qDaMAhQHYwxPSKk/XH+HmRTac9VeVXEeZSdz16gn4FvdsuOZsdZD2v8Xe1KrfDZyoF34BxilF6/xA4CyKXeEA7jskXOfUhMVFX/8O+ATASiSiTTelOtjMBGwfrOLk3I76t7oLWZnODwrXfum9FqG6IVmwqOgYomtMukbZPd6PqhOzN7ZPcI9RjTJ6DMc4OIyROP3EJcm+g4xsd0Uo1jXIO93Wydeo1hTQ5IGDSJG6y2lgu2mhWWy1LupfAbrtKhULfCubqBN4NAFBXCd44EEPpOC6eDOt1pqcDC3n1yStLQIDAQAB",
+  "action": {
+    "default_title": "Toggle this tab in UACT TabGroup"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "alarms",
+    "storage"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "uact",
+  "version": "2.0.0",
+  "description": "Zero-port Chrome/Edge extension + Windows desktop unified CLI for AI agents. Human-like batch fill, semantic AX diff & token-saving workflows — by ShipFirst.",
+  "type": "module",
+  "license": "MIT",
+  "author": "ShipFirst (跑通再说)",
+  "homepage": "https://github.com/hibyezero/uact#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hibyezero/uact.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hibyezero/uact/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "uact": "./uact.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.mjs",
+    "daemon:start": "node ./uact.mjs daemon start --browser-only",
+    "daemon:stop": "node ./uact.mjs daemon stop",
+    "health": "node ./uact.mjs health"
+  },
+  "keywords": [
+    "ai-agent",
+    "browser-automation",
+    "chrome-extension",
+    "cdp",
+    "accessibility-tree",
+    "cli",
+    "zero-dependency",
+    "shipfirst"
+  ]
+}

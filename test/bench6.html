@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>UACT Six-Challenge Browser Benchmark</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; max-width: 760px; margin: 0 auto; }
+    .box { border: 1px solid #d0d7de; border-radius: 10px; padding: 12px; margin-bottom: 12px; position: relative; }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid #0969da; background: #0969da; color: #fff; cursor: pointer; }
+    input[type="text"] { padding: 7px; width: 300px; }
+    .cover-wrap { position: relative; display: inline-block; }
+    .blocker { position: absolute; inset: 0; background: rgba(255, 0, 0, 0.35); z-index: 10; }
+  </style>
+</head>
+<body>
+  <h1>UACT 6 难关浏览器实测靶场</h1>
+
+  <div class="box">
+    <h3>1. 普通输入 + 可信点击</h3>
+    <input id="title-input" type="text" placeholder="输入测试标题" />
+    <button id="normal-btn" type="button">普通提交</button>
+    <span id="normal-status">WAIT</span>
+  </div>
+
+  <div class="box">
+    <h3>2. Closed Shadow DOM 按钮（12px 相邻高危按钮防误点）</h3>
+    <xhs-mock-publish id="closed-host"></xhs-mock-publish>
+    <span id="shadow-status">WAIT</span>
+  </div>
+
+  <div class="box">
+    <h3>3. 可见文件框直传</h3>
+    <input id="file-input" type="file" />
+    <span id="file-status">NO_FILE</span>
+  </div>
+
+  <div class="box">
+    <h3>4. 富文本 contenteditable（含旧草稿，验证真清空 + 多行中文）</h3>
+    <div id="rich-editor" contenteditable="true" style="border:1px solid #8c959f;min-height:48px;padding:8px;">旧草稿残留内容</div>
+  </div>
+
+  <div class="box">
+    <h3>5. 隐藏 display:none 文件框 + 自定义上传按钮（fileChooserOpened 拦截）</h3>
+    <input id="hidden-file" type="file" style="display:none;" />
+    <button id="hidden-upload-btn" type="button">上传隐藏图</button>
+    <span id="hidden-file-status">NO_HIDDEN_FILE</span>
+  </div>
+
+  <div class="box">
+    <h3>6. JS confirm 对话框（N1 送达语义）+ 遮挡防误点（hit_mismatch）</h3>
+    <button id="confirm-btn" type="button">触发确认框</button>
+    <span id="confirm-status">WAIT</span>
+    <span class="cover-wrap" style="margin-left:16px;">
+      <button id="covered-btn" type="button">被遮挡按钮</button>
+      <div id="cover-overlay" class="blocker"></div>
+    </span>
+    <span id="covered-status">UNTOUCHED</span>
+  </div>
+
+  <script>
+    document.getElementById('normal-btn').addEventListener('click', (e) => {
+      const val = document.getElementById('title-input').value;
+      document.getElementById('normal-status').textContent = `CLICKED(trusted=${e.isTrusted},val=${val})`;
+    });
+
+    document.getElementById('file-input').addEventListener('change', (e) => {
+      const files = [...e.target.files].map(f => `${f.name}(${f.size}B)`);
+      document.getElementById('file-status').textContent = files.join(',') || 'NO_FILE';
+    });
+
+    const hiddenInput = document.getElementById('hidden-file');
+    document.getElementById('hidden-upload-btn').addEventListener('click', () => hiddenInput.click());
+    hiddenInput.addEventListener('change', (e) => {
+      const files = [...e.target.files].map(f => `${f.name}(${f.size}B)`);
+      document.getElementById('hidden-file-status').textContent = files.join(',') || 'NO_HIDDEN_FILE';
+    });
+
+    document.getElementById('confirm-btn').addEventListener('click', (e) => {
+      const ok = window.confirm('确认提交草稿吗？');
+      document.getElementById('confirm-status').textContent = `CONFIRM(trusted=${e.isTrusted},accepted=${ok})`;
+    });
+
+    document.getElementById('covered-btn').addEventListener('click', () => {
+      document.getElementById('covered-status').textContent = 'BAD_CLICK';
+    });
+
+    class XhsMockPublish extends HTMLElement {
+      constructor() {
+        super();
+        const sr = this.attachShadow({ mode: 'closed' });
+        sr.innerHTML = `<div style="display:flex;gap:12px;width:360px;padding:8px;border:1px dashed #999;">
+          <button id="save-draft" style="padding:8px 16px;background:#eef;border:1px solid #66f;cursor:pointer;">暂存离开</button>
+          <button id="publish-now" style="padding:8px 16px;background:#f44;color:#fff;border:none;cursor:pointer;">发布</button>
+        </div>`;
+        sr.getElementById('save-draft').addEventListener('click', (e) => {
+          document.getElementById('shadow-status').textContent = `SHADOW_SAVED(trusted=${e.isTrusted})`;
+        });
+        sr.getElementById('publish-now').addEventListener('click', () => {
+          document.getElementById('shadow-status').textContent = 'WRONG_PUBLISH_CLICKED';
+        });
+      }
+    }
+    customElements.define('xhs-mock-publish', XhsMockPublish);
+  </script>
+</body>
+</html>
