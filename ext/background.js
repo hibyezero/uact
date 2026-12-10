@@ -1,4 +1,4 @@
-const EXT_VERSION = '0.2.0';
+const EXT_VERSION = '0.3.0';
 const UACT_GROUP_TITLE = 'UACT';
 const DEFAULT_FORBIDDEN_HOSTS = ['gemini.google.com', 'bard.google.com'];
 let activeForbiddenHosts = [...DEFAULT_FORBIDDEN_HOSTS];
@@ -54,7 +54,8 @@ const FORWARDED_EVENTS = new Set([
 
 const attachedTabs = new Set();
 const userCanceledTabs = new Set(); // A1+A6: Persisted to chrome.storage.session across SW restarts
-const autoAcceptDialogTabs = new Set(); // Opt-in tabs that auto-accept JS/beforeunload dialogs
+const autoAcceptDialogTabs = new Set(); // Opt-in tabs (e.g. maitian uact-shim) that auto-accept JS/beforeunload dialogs
+const userAddedTabs = new Set(); // Tabs manually added to UACT group by user toolbar click
 let loadStatePromise = null;
 let ws = null;
 let connecting = false; // A5: Prevents concurrent connectToGateway() races
@@ -80,7 +81,12 @@ function loadSessionSets() {
   if (!loadStatePromise) {
     loadStatePromise = (async () => {
       try {
-        const s = await chrome.storage.session.get(['uactAttachedTabs', 'uactUserCanceledTabs', 'uactAutoAcceptDialogTabs']);
+        const s = await chrome.storage.session.get([
+          'uactAttachedTabs',
+          'uactUserCanceledTabs',
+          'uactAutoAcceptDialogTabs',
+          'uactUserAddedTabs',
+        ]);
         if (Array.isArray(s?.uactAttachedTabs)) {
           for (const id of s.uactAttachedTabs) {
             if (Number.isInteger(id)) attachedTabs.add(id);
@@ -96,6 +102,11 @@ function loadSessionSets() {
             if (Number.isInteger(id)) autoAcceptDialogTabs.add(id);
           }
         }
+        if (Array.isArray(s?.uactUserAddedTabs)) {
+          for (const id of s.uactUserAddedTabs) {
+            if (Number.isInteger(id)) userAddedTabs.add(id);
+          }
+        }
       } catch {}
     })();
   }
@@ -108,6 +119,7 @@ function persistSessionSets() {
       uactAttachedTabs: [...attachedTabs],
       uactUserCanceledTabs: [...userCanceledTabs],
       uactAutoAcceptDialogTabs: [...autoAcceptDialogTabs],
+      uactUserAddedTabs: [...userAddedTabs],
     })
     .catch(() => {});
 }
@@ -239,6 +251,12 @@ async function syncAttachedTargets() {
         changed = true;
       }
     }
+    for (const id of [...userAddedTabs]) {
+      if (!liveIds.has(id)) {
+        userAddedTabs.delete(id);
+        changed = true;
+      }
+    }
     if (changed) persistSessionSets();
   } catch {}
 }
@@ -299,15 +317,34 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   }
 });
 
-// Live enforcement: detach immediately if tab navigates to forbidden URL or leaves UACT TabGroup
+// Live enforcement: detach & ungroup immediately if tab navigates to forbidden URL or leaves UACT TabGroup
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await loadSessionSets();
-  if (!attachedTabs.has(tabId)) return;
-  if (isForbiddenUrl(changeInfo.url) || isForbiddenUrl(tab?.url) || isForbiddenUrl(tab?.pendingUrl)) {
-    await detachQuietly(tabId);
-    sendWsJson({ type: 'cdp_detach', tabId, reason: 'url_forbidden' });
+  const forbidden = isForbiddenUrl(changeInfo?.url) || isForbiddenUrl(tab?.url) || isForbiddenUrl(tab?.pendingUrl);
+  if (forbidden) {
+    if (attachedTabs.has(tabId)) {
+      await detachQuietly(tabId);
+      sendWsJson({ type: 'cdp_detach', tabId, reason: 'url_forbidden' });
+    }
+    const noneGid = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
+    let gid = tab?.groupId;
+    if (gid === undefined) {
+      try { gid = (await chrome.tabs.get(tabId))?.groupId; } catch {}
+    }
+    if (gid !== undefined && gid !== noneGid) {
+      try {
+        const allowedGroups = await getUactGroupIds();
+        if (allowedGroups.has(gid)) {
+          await chrome.tabs.ungroup(tabId).catch(() => {});
+          userAddedTabs.delete(tabId);
+          persistSessionSets();
+          await chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+        }
+      } catch {}
+    }
     return;
   }
+  if (!attachedTabs.has(tabId)) return;
   if (changeInfo.groupId !== undefined) {
     const check = await isTabInUactGroup(tabId);
     if (!check.ok) {
@@ -334,6 +371,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   attachedTabs.delete(tabId);
   userCanceledTabs.delete(tabId);
   autoAcceptDialogTabs.delete(tabId);
+  userAddedTabs.delete(tabId);
   persistSessionSets();
 });
 
@@ -346,10 +384,13 @@ chrome.action.onClicked.addListener(async (tab) => {
   const existingGroup = groups[0];
   if (existingGroup && tab.groupId === existingGroup.id) {
     await detachQuietly(tab.id);
+    userAddedTabs.delete(tab.id);
+    persistSessionSets();
     await chrome.tabs.ungroup(tab.id);
     await chrome.action.setBadgeText({ tabId: tab.id, text: '' });
   } else {
     userCanceledTabs.delete(tab.id);
+    userAddedTabs.add(tab.id);
     persistSessionSets();
     const gid = existingGroup
       ? await chrome.tabs.group({ groupId: existingGroup.id, tabIds: [tab.id] })
@@ -481,6 +522,49 @@ async function handleRpc(id, op, payload) {
       });
     }
 
+    if (op === 'bringToFront') {
+      await loadSessionSets();
+      const tabId = payload?.tabId;
+      if (!Number.isInteger(tabId)) {
+        return sendWsJson({ type: 'rpc_res', id, error: { code: 'invalid_args', status: 400, message: 'bringToFront requires integer tabId' } });
+      }
+      if (userCanceledTabs.has(tabId)) {
+        return sendWsJson({
+          type: 'rpc_res',
+          id,
+          error: { code: 'canceled_by_user', status: 403, message: `User canceled debugging on tab ${tabId}; click UACT icon to re-authorize` },
+        });
+      }
+      const check = await isTabInUactGroup(tabId);
+      if (!check.ok) {
+        return sendWsJson({ type: 'rpc_res', id, error: { code: check.code, status: check.status, message: check.message } });
+      }
+      await chrome.tabs.update(tabId, { active: true });
+      let focused = false;
+      let attentionDrawn = false;
+      if (chrome.windows && Number.isInteger(check.tab.windowId)) {
+        let win = null;
+        try {
+          win = await chrome.windows.get(check.tab.windowId);
+        } catch {}
+        const winOpts = {
+          ...(win?.state === 'minimized' ? { state: 'normal' } : {}),
+          focused: true,
+          drawAttention: true,
+        };
+        try {
+          const updatedWin = await chrome.windows.update(check.tab.windowId, winOpts);
+          focused = Boolean(updatedWin?.focused);
+          attentionDrawn = true;
+        } catch {}
+      }
+      return sendWsJson({
+        type: 'rpc_res',
+        id,
+        result: { ok: true, tabId, focused, attentionDrawn },
+      });
+    }
+
     if (op === 'attach') {
       await loadSessionSets();
       const tabId = payload?.tabId;
@@ -534,7 +618,19 @@ async function handleRpc(id, op, payload) {
       if (!check.ok) {
         return sendWsJson({ type: 'rpc_res', id, error: { code: check.code, status: check.status, message: check.message } });
       }
+      const force = Boolean(payload?.force);
       const forceBeforeUnload = Boolean(payload?.forceBeforeUnload) || autoAcceptDialogTabs.has(tabId);
+      if (!force && !forceBeforeUnload && userAddedTabs.has(tabId)) {
+        return sendWsJson({
+          type: 'rpc_res',
+          id,
+          error: {
+            code: 'user_tab_protected',
+            status: 403,
+            message: `Tab ${tabId} was manually added by the user to "${UACT_GROUP_TITLE}"; pass --force to close it.`,
+          },
+        });
+      }
       if (forceBeforeUnload) {
         // B2: Keep debugger attached + Page.enable active so onEvent auto-accepts any beforeunload dialog during remove!
         autoAcceptDialogTabs.add(tabId);
@@ -566,10 +662,13 @@ async function handleRpc(id, op, payload) {
         }
         attachedTabs.delete(tabId);
         autoAcceptDialogTabs.delete(tabId);
+        userAddedTabs.delete(tabId);
         persistSessionSets();
         return sendWsJson({ type: 'rpc_res', id, result: { ok: true, tabId, forceBeforeUnload: true } });
       }
       await detachQuietly(tabId);
+      userAddedTabs.delete(tabId);
+      persistSessionSets();
       await chrome.tabs.remove(tabId);
       return sendWsJson({ type: 'rpc_res', id, result: { ok: true, tabId } });
     }

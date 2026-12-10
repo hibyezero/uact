@@ -1,6 +1,6 @@
 {
   "name": "uact",
-  "version": "2.0.0",
+  "version": "2.5.0",
   "description": "Zero-port Chrome/Edge extension + Windows desktop unified CLI for AI agents. Human-like batch fill, semantic AX diff & token-saving workflows — by ShipFirst.",
   "type": "module",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "uact": "./uact.mjs"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs",
+    "test": "node --test test/unit.test.mjs test/v25.test.mjs",
     "daemon:start": "node ./uact.mjs daemon start",
     "daemon:stop": "node ./uact.mjs daemon stop",
     "health": "node ./uact.mjs health"

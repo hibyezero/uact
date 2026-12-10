@@ -11,17 +11,19 @@ import {
   EXIT_CODES,
   MAX_BODY_BYTES,
   MAX_TIMEOUT_MS,
+  MAX_WAIT_HUMAN_MS,
   PINNED_EXT_ID,
   PINNED_EXT_ORIGIN,
-  getAllowedExtOrigins,
+  getAliasesForInstance,
   getExtConfigPath,
   getForbiddenUrlHosts,
-  getPinnedExtId,
   getRuntimePaths,
   isBrowserTargetKind,
   isCdpPortAllowed,
   isForbiddenUrl,
   parseTarget,
+  readAliases,
+  resolveInstanceAlias,
   validateUploadFiles,
 } from './lib/config.mjs';
 import { KeyedMutex, MutexError } from './lib/mutex.mjs';
@@ -29,9 +31,9 @@ import { WinBridge, WinBridgeError } from './lib/win-bridge.mjs';
 import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
 import { attachUpgradeHandler } from './lib/ws-server.mjs';
 import { ExtHub } from './lib/ext-hub.mjs';
+import { ensureHud, pollHudSignal, probeHudSignal, removeHud } from './lib/hud-overlay.mjs';
 
 export function detectIntegrityLevel() {
-  if (process.platform !== 'win32') return Promise.resolve('unknown');
   return new Promise((resolve) => {
     const child = cp.spawn('whoami.exe', ['/groups'], {
       windowsHide: true,
@@ -57,7 +59,6 @@ export function detectIntegrityLevel() {
 }
 
 function hardenPathBestEffort(targetPath, { isDir = false } = {}) {
-  if (process.platform !== 'win32') return;
   try {
     const user = os.userInfo().username;
     if (!user) return;
@@ -145,7 +146,7 @@ function appendAudit(auditFile, entry) {
   } catch {}
 }
 
-// Minimal CDP method allowlist for POST /ext-cdp (zero-port driver; strictly blocks Runtime.enable/Network.*/Storage.*)
+// Minimal CDP method allowlist for POST /ext-cdp (maitian zero-port driver; strictly blocks Runtime.enable/Network.*/Storage.*)
 const EXT_CDP_ALLOWED_METHODS = new Set([
   'Runtime.evaluate',
   'DOM.setFileInputFiles',
@@ -157,8 +158,24 @@ const EXT_CDP_ALLOWED_METHODS = new Set([
   'Page.handleJavaScriptDialog',
   'Page.captureScreenshot',
 ]);
-const EXT_CDP_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB for large base64 PNG payloads
+const EXT_CDP_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB for large base64 PNG payloads (e.g. x-article-draft)
 const EXT_CDP_MAX_SCREENSHOT_BYTES = 12 * 1024 * 1024;
+
+// Write-class CDP methods blocked on /ext-cdp when tabOwnership === 'user_in_control'
+const EXT_CDP_WRITE_METHODS = new Set([
+  'DOM.setFileInputFiles',
+  'DOM.focus',
+  'Page.navigate',
+  'Page.reload',
+  'Runtime.evaluate',
+  'Runtime.callFunctionOn',
+]);
+
+function isExtCdpWriteMethod(method) {
+  return typeof method === 'string' && (method.startsWith('Input.') || EXT_CDP_WRITE_METHODS.has(method));
+}
+
+const AUTO_FRONT_BLOCK_CODES = new Set(['hit_mismatch', 'target_disabled', 'wait_failed_text']);
 
 function checkExtCdpDualGate(env, instanceId) {
   if (String(env?.UACT_ALLOW_EXT_CDP || '') !== '1') {
@@ -188,24 +205,34 @@ export function createGatewayServer({
   token = crypto.randomBytes(32).toString('hex'),
   extToken = crypto.randomBytes(32).toString('hex'),
   env = process.env,
-  desktopBridge,
+  cuaBridge,
   cdpBridge,
   extHub = null,
   mutex = new KeyedMutex({ maxQueue: 16 }),
   auditFile = null,
+  runtimeDir = null,
   integrityLevel = 'unknown',
-  allowedExtOrigins = getAllowedExtOrigins(env),
+  allowedExtOrigins = new Set([PINNED_EXT_ORIGIN]),
   onShutdownRequest = null,
 } = {}) {
   const startedAt = Date.now();
+  const effectiveRuntimeDir = runtimeDir || getRuntimePaths(env?.UACT_RUNTIME_DIR || undefined).dir;
   let boundPort = null;
+
+  // Lock-free ownership map: key = target lockKey (ext:<instId>:<tabId> | cdp:<port>:<id>), value = 'user_in_control' (default 'agent')
+  const tabOwnership = new Map();
+  // Tabs opened with --hud keep HUD active by default across actions until closed/detached
+  const hudAutoTabs = new Set();
 
   // Lightweight attach cache for /ext-cdp; automatically invalidated on detach/disconnect/close
   const extCdpReadyTabs = new Set();
   if (extHub) {
     extHub.on('cdp_detach', (ev) => {
       if (ev?.instanceId && Number.isInteger(ev?.tabId)) {
-        extCdpReadyTabs.delete(`ext:${ev.instanceId}:${ev.tabId}`);
+        const key = `ext:${ev.instanceId}:${ev.tabId}`;
+        extCdpReadyTabs.delete(key);
+        tabOwnership.delete(key);
+        hudAutoTabs.delete(key);
       }
     });
     extHub.on('disconnected', (instId) => {
@@ -213,8 +240,50 @@ export function createGatewayServer({
       for (const k of [...extCdpReadyTabs]) {
         if (k.startsWith(prefix)) extCdpReadyTabs.delete(k);
       }
+      for (const k of [...tabOwnership.keys()]) {
+        if (k.startsWith(prefix)) tabOwnership.delete(k);
+      }
+      for (const k of [...hudAutoTabs]) {
+        if (k.startsWith(prefix)) hudAutoTabs.delete(k);
+      }
     });
   }
+
+  const getOwner = (lockKey) => tabOwnership.get(lockKey) || 'agent';
+
+  // Lock-free write guard + fast (<=300ms) HUD resume probe before returning 409 user_in_control
+  const checkOwnershipBeforeWrite = async (parsed) => {
+    if (!parsed || !isBrowserTargetKind(parsed.kind)) return { allowed: true };
+    if (getOwner(parsed.lockKey) !== 'user_in_control') return { allowed: true };
+
+    const probe = await probeHudSignal(cdpBridge, extHub, parsed, {
+      consume: true,
+      reattachOnMissing: true,
+      mode: 'user_in_control',
+      label: '人工接管中 · 完成后点继续',
+      timeoutMs: 300,
+    });
+    if (probe?.signal?.action === 'resume') {
+      tabOwnership.delete(parsed.lockKey);
+      const sess = cdpBridge?.sessions?.get(parsed.lockKey);
+      if (sess && !sess.closed && !hudAutoTabs.has(parsed.lockKey)) {
+        removeHud(sess, { timeoutMs: 250 }).catch(() => {});
+      }
+      return { allowed: true, resumedByHud: true };
+    }
+    return { allowed: false, hudReattached: Boolean(probe?.reattached) };
+  };
+
+  const sendUserInControl409 = (res, parsed, { hudReattached = false } = {}) =>
+    sendJson(res, 409, {
+      ok: false,
+      error: {
+        code: 'user_in_control',
+        retry: 'safe',
+        message: `Target ${parsed.raw} is currently under user control. Click [▶ 继续] in HUD or run "uact resume ${parsed.raw}" to resume automation.`,
+        details: { target: parsed.raw, owner: 'user_in_control', hudReattached },
+      },
+    });
 
   const server = http.createServer(async (req, res) => {
     const t0 = Date.now();
@@ -288,6 +357,18 @@ export function createGatewayServer({
     try {
       // GET /health
       if (req.method === 'GET' && pathname === '/health') {
+        const aliases = readAliases(effectiveRuntimeDir);
+        const rawExtStats = extHub ? { extId: PINNED_EXT_ID, ...extHub.stats() } : { connected: false, instanceCount: 0, instances: [] };
+        const extWithAliases = {
+          ...rawExtStats,
+          aliases,
+          instances: Array.isArray(rawExtStats.instances)
+            ? rawExtStats.instances.map((x) => ({
+                ...x,
+                aliases: getAliasesForInstance(x.instanceId, aliases),
+              }))
+            : [],
+        };
         return sendJson(res, 200, {
           ok: true,
           pid: process.pid,
@@ -298,11 +379,218 @@ export function createGatewayServer({
             integrityLevel === 'High' || integrityLevel === 'System'
               ? `Gateway running at ${integrityLevel} integrity; Medium clients can reach it via loopback.`
               : null,
-          desktop: desktopBridge ? desktopBridge.health() : { enabled: false, status: 'disabled' },
+          cua: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
+          desktop: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
           cdp: cdpBridge ? cdpBridge.stats() : { activeSockets: 0, cachedSnapshots: 0 },
-          ext: extHub ? { extId: getPinnedExtId(env), ...extHub.stats() } : { connected: false, instanceCount: 0, instances: [] },
+          ext: extWithAliases,
+          ownership: { userInControlCount: tabOwnership.size },
           mutex: mutex.stats(),
         });
+      }
+
+      // GET /ownership (lock-free, never enters KeyedMutex)
+      if (req.method === 'GET' && pathname === '/ownership') {
+        const targetRaw = urlObj.searchParams.get('target');
+        if (targetRaw) {
+          const parsed = parseTarget(targetRaw);
+          if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/ownership requires ext: or cdp: target' } });
+          }
+          return sendJson(res, 200, { ok: true, target: parsed.raw, owner: getOwner(parsed.lockKey) });
+        }
+        const entries = {};
+        for (const [k, v] of tabOwnership.entries()) entries[k] = v;
+        return sendJson(res, 200, { ok: true, ownership: entries });
+      }
+
+      // POST /takeover (lock-free, never enters KeyedMutex)
+      if (req.method === 'POST' && pathname === '/takeover') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/takeover requires ext: or cdp: target' } });
+        }
+        tabOwnership.set(parsed.lockKey, 'user_in_control');
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '人工接管中 · 完成后点继续';
+        const sess = cdpBridge?.sessions?.get(parsed.lockKey);
+        if (sess && !sess.closed && body.hud !== false) {
+          ensureHud(sess, { mode: 'user_in_control', label: reason, timeoutMs: 300 }).catch(() => {});
+        }
+        return sendJson(res, 200, { ok: true, target: parsed.raw, owner: 'user_in_control' });
+      }
+
+      // POST /resume (lock-free, never enters KeyedMutex)
+      if (req.method === 'POST' && pathname === '/resume') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/resume requires ext: or cdp: target' } });
+        }
+        tabOwnership.delete(parsed.lockKey);
+        const sess = cdpBridge?.sessions?.get(parsed.lockKey);
+        if (sess && !sess.closed && sess.hudEnabled) {
+          if (hudAutoTabs.has(parsed.lockKey)) {
+            ensureHud(sess, { mode: 'agent', label: 'UACT 运行中', timeoutMs: 300 }).catch(() => {});
+          } else {
+            removeHud(sess, { timeoutMs: 300 }).catch(() => {});
+          }
+        }
+        return sendJson(res, 200, { ok: true, target: parsed.raw, owner: 'agent' });
+      }
+
+      // POST /bring-to-front (activates tab + focuses window with drawAttention; graceful downgrade on old extension)
+      if (req.method === 'POST' && pathname === '/bring-to-front') {
+        const body = await readJsonBody(req);
+        if (!extHub) {
+          return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: 'Extension bridge not enabled' } });
+        }
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || parsed.kind !== 'ext') {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/bring-to-front requires ext:<instanceId>:<tabId>' } });
+        }
+        const resFront = await extHub.bringToFront(parsed.instanceId, parsed.tabId, 4000);
+        return sendJson(res, 200, { target: parsed.raw, ...resFront });
+      }
+
+      // POST /wait-human (dedicated lock-free polling route, up to 300s)
+      if (req.method === 'POST' && pathname === '/wait-human') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/wait-human requires ext: or cdp: target' } });
+        }
+        const waitTimeoutMs = Math.min(
+          MAX_WAIT_HUMAN_MS,
+          Math.max(500, Number.isInteger(body.timeoutMs) ? body.timeoutMs : 120_000),
+        );
+        const pollMs = Math.min(1000, Math.max(40, Number.isInteger(body.pollIntervalMs) ? body.pollIntervalMs : 300));
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '等待人工处理 · 完成后点继续';
+        const autoFront = body.autoFront !== false;
+        const untilTerms = typeof body.untilText === 'string' && body.untilText.trim()
+          ? body.untilText.split('|').map((s) => s.trim().toLowerCase()).filter(Boolean)
+          : [];
+
+        let bringToFrontRes = null;
+        if (autoFront && parsed.kind === 'ext' && extHub) {
+          bringToFrontRes = await extHub.bringToFront(parsed.instanceId, parsed.tabId, 3000).catch((e) => ({
+            ok: false,
+            reason: e?.code || 'bring_to_front_failed',
+            message: e?.message || String(e),
+          }));
+        }
+
+        // Briefly obtain session (if needed) to mount orange HUD pill, then immediately release KeyedMutex!
+        let sess = cdpBridge?.sessions?.get(parsed.lockKey) || null;
+        if ((!sess || sess.closed) && cdpBridge) {
+          try {
+            sess = await mutex.run(
+              parsed.lockKey,
+              (ctx) => cdpBridge._getSessionUnlocked(parsed, ctx),
+              { deadlineMs: Date.now() + 5000 },
+            );
+          } catch {
+            sess = null;
+          }
+        }
+        if (sess && !sess.closed) {
+          await ensureHud(sess, { mode: 'user_in_control', label: reason, timeoutMs: 800 });
+        }
+
+        tabOwnership.set(parsed.lockKey, 'user_in_control');
+        const tStart = Date.now();
+        let resumedBy = null;
+
+        while (Date.now() - tStart < waitTimeoutMs) {
+          // 1. External API / CLI `uact resume`
+          if (getOwner(parsed.lockKey) !== 'user_in_control') {
+            resumedBy = 'api_resume';
+            break;
+          }
+          // 2. HUD button signal + cross-navigation HUD re-attachment
+          const liveSess = cdpBridge?.sessions?.get(parsed.lockKey) || sess;
+          if (liveSess && !liveSess.closed && liveSess.transport?.isOpen?.()) {
+            const probe = await pollHudSignal(liveSess, {
+              consume: true,
+              reattachOnMissing: true,
+              mode: 'user_in_control',
+              label: reason,
+              timeoutMs: 300,
+            });
+            if (probe?.signal?.action === 'resume') {
+              resumedBy = 'hud_button';
+              break;
+            }
+            // 3. Optional untilText check
+            if (untilTerms.length > 0 && typeof cdpBridge?._collectAllFramesText === 'function') {
+              const txt = (await cdpBridge._collectAllFramesText(liveSess, 500).catch(() => '')).toLowerCase();
+              if (untilTerms.some((term) => txt.includes(term))) {
+                resumedBy = 'until_text';
+                break;
+              }
+            }
+          }
+          const rem = waitTimeoutMs - (Date.now() - tStart);
+          if (rem <= 0) break;
+          await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)));
+        }
+
+        const elapsedMs = Date.now() - tStart;
+        if (resumedBy) {
+          tabOwnership.delete(parsed.lockKey);
+          const liveSess = cdpBridge?.sessions?.get(parsed.lockKey) || sess;
+          if (liveSess && !liveSess.closed) {
+            if (hudAutoTabs.has(parsed.lockKey)) {
+              await ensureHud(liveSess, { mode: 'agent', label: 'UACT 运行中', timeoutMs: 300 });
+            } else {
+              await removeHud(liveSess, { timeoutMs: 350 });
+            }
+          }
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['wait_human'], durationMs: elapsedMs, ok: true, errorCode: null });
+          return sendJson(res, 200, {
+            ok: true,
+            target: parsed.raw,
+            resumedBy,
+            elapsedMs,
+            ...(bringToFrontRes ? { bringToFront: bringToFrontRes } : {}),
+          });
+        }
+
+        appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['wait_human'], durationMs: elapsedMs, ok: false, errorCode: 'wait_human_timeout' });
+        return sendJson(res, 408, {
+          ok: false,
+          error: {
+            code: 'wait_human_timeout',
+            retry: 'safe',
+            message: `wait-human timed out after ${elapsedMs}ms waiting for human resume on ${parsed.raw}`,
+            details: { target: parsed.raw, elapsedMs, owner: getOwner(parsed.lockKey) },
+          },
+        });
+      }
+
+      // POST /verify (standalone read-only multi-predicate steady-state verification)
+      if (req.method === 'POST' && pathname === '/verify') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || !isBrowserTargetKind(parsed.kind)) {
+          return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/verify requires ext: or cdp: target' } });
+        }
+        if (parsed.kind === 'cdp') {
+          const portCheck = isCdpPortAllowed(parsed.port, env);
+          if (!portCheck.allowed) {
+            return sendJson(res, 403, { ok: false, error: { code: portCheck.code, retry: 'safe', message: portCheck.message } });
+          }
+        }
+        const reqTimeout = Math.min(
+          MAX_TIMEOUT_MS,
+          Math.max(1000, Number.isInteger(body.timeoutMs) ? body.timeoutMs + 2000 : DEFAULT_TIMEOUT_MS),
+        );
+        const deadlineMs = Date.now() + reqTimeout;
+        const result = await mutex.run(
+          parsed.lockKey,
+          (ctx) => cdpBridge.verifyUnlocked(parsed, body, ctx),
+          { deadlineMs },
+        );
+        return sendJson(res, 200, result);
       }
 
       // POST /shutdown
@@ -322,17 +610,21 @@ export function createGatewayServer({
         if (!/^https?:\/\//i.test(url)) {
           return sendJson(res, 400, { ok: false, error: { code: 'invalid_args', retry: 'safe', message: 'open-tab requires http(s) url' } });
         }
+        const rawInst = typeof body.instanceId === 'string' && body.instanceId.trim() ? body.instanceId.trim() : null;
+        const resolvedInst = rawInst ? resolveInstanceAlias(rawInst, effectiveRuntimeDir) : null;
+        const targetInstanceId = resolvedInst ? resolvedInst.instanceId : null;
         const autoAcceptDialogs = Boolean(body.autoAcceptDialogs);
         if (autoAcceptDialogs) {
-          const gate = checkExtCdpDualGate(env, body.instanceId || null);
+          const gate = checkExtCdpDualGate(env, targetInstanceId || null);
           if (!gate.ok) {
             return sendJson(res, 403, { ok: false, error: { code: gate.code, retry: 'safe', message: gate.message } });
           }
         }
-        const instLockKey = `ext-tabgroup:${body.instanceId || 'default'}`;
+        const instLockKey = `ext-tabgroup:${targetInstanceId || 'default'}`;
         const out = await mutex.run(instLockKey, async () => {
           const openOpts = {
-            instanceId: body.instanceId || null,
+            instanceId: targetInstanceId,
+            requestedLabel: rawInst,
             requireInstanceId: Boolean(body.requireInstanceId),
             active: Boolean(body.active),
             autoAcceptDialogs,
@@ -347,8 +639,11 @@ export function createGatewayServer({
             throw err;
           }
         }, { deadlineMs: Date.now() + 12_000 });
+        if (Boolean(body.hud) && out?.target) {
+          hudAutoTabs.add(out.target);
+        }
         appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: out.target, ops: ['open_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });
-        return sendJson(res, 200, out);
+        return sendJson(res, 200, { ...out, ...(body.hud ? { hud: true } : {}), ...(resolvedInst?.alias ? { alias: resolvedInst.alias } : {}) });
       }
 
       // POST /close-tab (closes a managed tab inside the UACT TabGroup via uact-ext)
@@ -361,6 +656,11 @@ export function createGatewayServer({
         if (!parsed.ok || parsed.kind !== 'ext') {
           return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: '/close-tab requires ext:<instanceId>:<tabId>' } });
         }
+        const ownCheck = await checkOwnershipBeforeWrite(parsed);
+        if (!ownCheck.allowed) {
+          return sendUserInControl409(res, parsed, ownCheck);
+        }
+        const force = Boolean(body.force);
         const forceBeforeUnload = Boolean(body.forceBeforeUnload);
         if (forceBeforeUnload) {
           const gate = checkExtCdpDualGate(env, parsed.instanceId);
@@ -380,8 +680,10 @@ export function createGatewayServer({
               if (s) s.closed = true;
             }
             await mutex.run(`ext-tabgroup:${parsed.instanceId}`, async () => {
-              await extHub.closeTab(parsed.instanceId, parsed.tabId, { forceBeforeUnload }, 6000);
+              await extHub.closeTab(parsed.instanceId, parsed.tabId, { force, forceBeforeUnload }, 6000);
             }, { deadlineMs });
+            tabOwnership.delete(parsed.lockKey);
+            hudAutoTabs.delete(parsed.lockKey);
             return { ok: true, target: parsed.raw, closed: true };
           }, { deadlineMs });
           appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['close_tab'], durationMs: Date.now() - t0, ok: true, errorCode: null });
@@ -444,6 +746,13 @@ export function createGatewayServer({
         if (!EXT_CDP_ALLOWED_METHODS.has(method)) {
           appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method || '?'], durationMs: Date.now() - t0, ok: false, errorCode: 'cdp_method_forbidden' });
           return sendJson(res, 403, { ok: false, error: { code: 'cdp_method_forbidden', retry: 'safe', message: `CDP method "${method}" is not allowed on /ext-cdp` } });
+        }
+        if (isExtCdpWriteMethod(method)) {
+          const ownCheck = await checkOwnershipBeforeWrite(parsed);
+          if (!ownCheck.allowed) {
+            appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: [method], durationMs: Date.now() - t0, ok: false, errorCode: 'user_in_control' });
+            return sendUserInControl409(res, parsed, ownCheck);
+          }
         }
         let params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? { ...body.params } : {};
         if (method === 'Page.captureScreenshot') {
@@ -536,6 +845,7 @@ export function createGatewayServer({
         const deadlineMs = Date.now() + DEFAULT_TIMEOUT_MS;
         const portsRaw = urlObj.searchParams.get('ports') || env.UACT_DEFAULT_SCAN_PORTS || '';
         const noExt = urlObj.searchParams.get('noExt') === 'true';
+        const instanceParam = (urlObj.searchParams.get('instance') || '').trim();
         const ports = portsRaw
           ? portsRaw.split(',').map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isInteger(n))
           : [];
@@ -553,13 +863,42 @@ export function createGatewayServer({
           session: urlObj.searchParams.get('session') || undefined,
         };
 
-        const [windows, extPages, pages] = await Promise.all([
-          desktopBridge && desktopBridge.enabled
-            ? mutex.run('win:desktop', (ctx) => desktopBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
+        let extPagesPromise = Promise.resolve([]);
+        if (instanceParam && !noExt) {
+          if (!extHub) {
+            return sendJson(res, 503, { ok: false, error: { code: 'ext_not_connected', retry: 'safe', message: `Extension bridge not enabled (requested instance "${instanceParam}")` } });
+          }
+          const resolved = resolveInstanceAlias(instanceParam, effectiveRuntimeDir);
+          extPagesPromise = extHub.listInstanceTabs(resolved.instanceId, 3000).catch((err) => {
+            if (err?.code === 'ext_not_connected') {
+              const label = resolved.alias ? `${resolved.alias} (instanceId=${resolved.instanceId})` : resolved.instanceId;
+              const wrapped = new Error(`Extension instance "${label}" is not connected (strictly refusing fallback to other instances)`);
+              wrapped.code = 'ext_not_connected';
+              wrapped.status = 503;
+              wrapped.retry = 'safe';
+              throw wrapped;
+            }
+            throw err;
+          });
+        } else if (extHub && !noExt) {
+          extPagesPromise = extHub.listAllTabs(3000);
+        }
+
+        const [windows, extPagesRaw, pages] = await Promise.all([
+          cuaBridge && cuaBridge.enabled
+            ? mutex.run('cua:desktop', (ctx) => cuaBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
             : Promise.resolve([]),
-          extHub && !noExt ? extHub.listAllTabs(3000) : Promise.resolve([]),
+          extPagesPromise,
           cdpBridge && ports.length > 0 ? cdpBridge.listPagesOnPorts(ports, 3000) : Promise.resolve([]),
         ]);
+
+        const aliases = readAliases(effectiveRuntimeDir);
+        const extPages = Array.isArray(extPagesRaw)
+          ? extPagesRaw.map((p) => {
+              const aList = getAliasesForInstance(p.instanceId, aliases);
+              return aList.length > 0 ? { ...p, aliases: aList } : p;
+            })
+          : [];
 
         return sendJson(res, 200, { ok: true, windows, extPages, pages });
       }
@@ -604,19 +943,62 @@ export function createGatewayServer({
         }
         const auditMeta = pathname === '/snap' ? null : { target: parsed.raw, ops };
 
+        // Lock-free write ownership check BEFORE entering KeyedMutex (covers /act, /eval, /upload)
+        if (isBrowser && pathname !== '/snap') {
+          const ownCheck = await checkOwnershipBeforeWrite(parsed);
+          if (!ownCheck.allowed) {
+            if (auditMeta) {
+              appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: auditMeta.target, ops: auditMeta.ops, durationMs: Date.now() - t0, ok: false, errorCode: 'user_in_control' });
+            }
+            return sendUserInControl409(res, parsed, ownCheck);
+          }
+        }
+
+        const triggerAutoFrontOnBlock = async (errCode, errMsg) => {
+          if (!Boolean(body.autoFrontOnBlock) || !isBrowser || !AUTO_FRONT_BLOCK_CODES.has(errCode)) {
+            return null;
+          }
+          tabOwnership.set(parsed.lockKey, 'user_in_control');
+          let btf = null;
+          if (parsed.kind === 'ext' && extHub) {
+            btf = await extHub.bringToFront(parsed.instanceId, parsed.tabId, 3000).catch((e) => ({
+              ok: false,
+              reason: e?.code || 'bring_to_front_failed',
+            }));
+          }
+          const sess = cdpBridge?.sessions?.get(parsed.lockKey);
+          if (sess && !sess.closed) {
+            await ensureHud(sess, {
+              mode: 'user_in_control',
+              label: `阻塞(${errCode}) · 处理后点继续`,
+              timeoutMs: 600,
+            });
+          }
+          return { autoFronted: true, owner: 'user_in_control', reason: errCode, message: errMsg, ...(btf ? { bringToFront: btf } : {}) };
+        };
+
         try {
           const result = await mutex.run(
             parsed.lockKey,
             async (ctx) => {
               if (pathname === '/snap') {
                 return parsed.kind === 'win'
-                  ? desktopBridge.snapWindowUnlocked(parsed, body, ctx)
+                  ? cuaBridge.snapWindowUnlocked(parsed, body, ctx)
                   : cdpBridge.snapUnlocked(parsed, body, ctx);
               }
               if (pathname === '/act') {
-                return isBrowser
-                  ? cdpBridge.actUnlocked(parsed, body, ctx)
-                  : desktopBridge.actUnlocked(parsed, body, ctx);
+                if (isBrowser) {
+                  const keepHud = hudAutoTabs.has(parsed.lockKey);
+                  const actBody = {
+                    ...body,
+                    hud: Boolean(body.hud) || keepHud,
+                    keepHud,
+                    checkTakeover: async () => getOwner(parsed.lockKey) === 'user_in_control',
+                    onHudTakeover: () => tabOwnership.set(parsed.lockKey, 'user_in_control'),
+                  };
+                  return cdpBridge.actUnlocked(parsed, actBody, ctx);
+                }
+                return cuaBridge.actUnlocked(parsed, body, ctx);
               }
               if (pathname === '/eval') {
                 return cdpBridge.evalUnlocked(parsed, body, ctx);
@@ -627,6 +1009,13 @@ export function createGatewayServer({
             },
             { deadlineMs },
           );
+
+          if (result?.ok === false && result?.error?.code) {
+            const af = await triggerAutoFrontOnBlock(result.error.code, result.error.message);
+            if (af) {
+              result.error.details = { ...(result.error.details || {}), ...af };
+            }
+          }
 
           if (auditMeta) {
             appendAudit(auditFile, {
@@ -639,9 +1028,15 @@ export function createGatewayServer({
               errorCode: result?.error?.code || null,
             });
           }
-          const httpStatus = result?.ok === false ? 422 : 200;
+          const httpStatus = result?.ok === false
+            ? (result?.error?.code === 'user_in_control' ? 409 : 422)
+            : 200;
           return sendJson(res, httpStatus, result);
         } catch (err) {
+          const af = await triggerAutoFrontOnBlock(err?.code, err?.message);
+          if (af && err && typeof err === 'object') {
+            err.details = { ...(err.details || {}), ...af };
+          }
           return handleErr(err, auditMeta);
         }
       }
@@ -754,26 +1149,22 @@ async function main() {
   }
 
   const integrityLevel = await detectIntegrityLevel();
-  const desktopBridge = new WinBridge({ env: process.env, enabled: !browserOnly });
+  const cuaBridge = new WinBridge({ env: process.env, enabled: !browserOnly });
   const token = crypto.randomBytes(32).toString('hex');
   const extToken = crypto.randomBytes(32).toString('hex');
   const extHub = new ExtHub({ extToken, env: process.env });
   const cdpBridge = new CdpBridge({ env: process.env, extHub });
 
-  if (!browserOnly) {
-    if (desktopBridge.enabled) {
-      try {
-        const st = await desktopBridge.start();
-        log(`native desktop UIA worker ready (version=${st.version}, epoch=${st.driverEpoch})`);
-      } catch (err) {
-        log(`native desktop UIA startup failed: ${err.code || 'err'} - ${err.message}. Hint: run "node uact.mjs daemon start --browser-only" if you are in an isolated desktop session or only need browser automation.`);
-        await desktopBridge.stop().catch(() => {});
-        cdpBridge.closeAll();
-        extHub.closeAll();
-        process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
-      }
-    } else {
-      log(`native desktop UIA skipped (platform=${process.platform}; running browser-only mode)`);
+  if (!browserOnly && cuaBridge.enabled) {
+    try {
+      const st = await cuaBridge.start();
+      log(`native desktop UIA worker ready (version=${st.version}, epoch=${st.driverEpoch})`);
+    } catch (err) {
+      log(`native desktop UIA startup failed: ${err.code || 'err'} - ${err.message}`);
+      await cuaBridge.stop().catch(() => {});
+      cdpBridge.closeAll();
+      extHub.closeAll();
+      process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
     }
   }
 
@@ -787,7 +1178,7 @@ async function main() {
         }
       }
     } catch {}
-    // Remove extToken file on shutdown so no stale token lingers while port is unbound
+    // Grok #7: Remove extToken file on shutdown so no stale token lingers while port is unbound
     try {
       if (fs.existsSync(extConfigFile)) {
         const cur = JSON.parse(fs.readFileSync(extConfigFile, 'utf8'));
@@ -814,7 +1205,7 @@ async function main() {
     server.closeAllConnections?.();
     await Promise.allSettled([
       new Promise((resolve) => server.close(() => resolve())),
-      desktopBridge.stop().catch(() => {}),
+      cuaBridge.stop().catch(() => {}),
     ]);
     clearTimeout(forceExitTimer);
     log('uactd shutdown clean exit');
@@ -825,7 +1216,7 @@ async function main() {
     token,
     extToken,
     env: process.env,
-    desktopBridge,
+    cuaBridge,
     cdpBridge,
     extHub,
     auditFile: rt.auditFile,
@@ -833,7 +1224,7 @@ async function main() {
     onShutdownRequest: () => shutdown('POST /shutdown'),
   });
 
-  // Bind & listen FIRST; only publish tokens AFTER bind succeeds
+  // Grok #7: Bind & listen FIRST; only publish tokens AFTER bind succeeds!
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
@@ -843,7 +1234,6 @@ async function main() {
   });
 
   const actualPort = server.address().port;
-  const activeExtId = getPinnedExtId(process.env);
   try {
     writeAtomicJsonStrict(
       rt.gatewayFile,
@@ -854,31 +1244,31 @@ async function main() {
         startedAt: new Date().toISOString(),
         browserOnly,
         integrityLevel,
-        desktopVersion: desktopBridge.serverVersion,
+        cuaVersion: cuaBridge.serverVersion,
       },
       { retries: 5, hardenDir: true },
     );
-    // Only harden config.local.json file ACL — never strip inheritance on ext/ directory
+    // Grok #8: Only harden config.local.json file ACL — NEVER strip inheritance on ext/ directory!
     writeAtomicJsonStrict(
       extConfigFile,
       {
         pid: process.pid,
         port: actualPort,
         extToken,
-        extId: activeExtId,
+        extId: PINNED_EXT_ID,
         forbiddenHosts: getForbiddenUrlHosts(process.env),
         updatedAt: new Date().toISOString(),
       },
       { retries: 5, hardenDir: false },
     );
   } catch (err) {
-    // Never stay up with stale/split-brain token file
+    // Grok #5: Never stay up with stale/split-brain token file!
     log(`FATAL token publish failed: ${err.message}`);
     await shutdown('token_publish_failed');
     return;
   }
 
-  log(`uactd listening on http://127.0.0.1:${actualPort} (pid=${process.pid}, integrity=${integrityLevel}, browserOnly=${browserOnly}, extId=${activeExtId})`);
+  log(`uactd listening on http://127.0.0.1:${actualPort} (pid=${process.pid}, integrity=${integrityLevel}, browserOnly=${browserOnly}, extId=${PINNED_EXT_ID})`);
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

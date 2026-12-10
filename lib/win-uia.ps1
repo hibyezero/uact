@@ -30,6 +30,12 @@ public static class UactWinNative {
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct INPUT {
         public uint type;
         public INPUTUNION u;
@@ -69,6 +75,9 @@ public static class UactWinNative {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
@@ -87,6 +96,7 @@ public static class UactWinNative {
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
     private const uint PW_RENDERFULLCONTENT = 0x00000002;
+    private const uint GA_ROOT = 2;
 
     public class WinInfo {
         public int pid;
@@ -198,8 +208,10 @@ public static class UactWinNative {
 
         var stack = new Stack<Tuple<AutomationElement, int>>();
         stack.Push(Tuple.Create(root, 0));
+        var sw = Stopwatch.StartNew();
+        int uiaBudgetMs = string.IsNullOrEmpty(screenshotPath) ? 5000 : 1800;
 
-        while (stack.Count > 0 && nodes.Count < cap) {
+        while (stack.Count > 0 && nodes.Count < cap && sw.ElapsedMilliseconds < uiaBudgetMs) {
             var item = stack.Pop();
             var el = item.Item1;
             int depth = item.Item2;
@@ -281,7 +293,7 @@ public static class UactWinNative {
                 var children = new List<AutomationElement>();
                 AutomationElement child = walker.GetFirstChild(el);
                 int guard = 0;
-                while (child != null && guard < 200) {
+                while (child != null && guard < 200 && sw.ElapsedMilliseconds < uiaBudgetMs) {
                     children.Add(child);
                     try { child = walker.GetNextSibling(child); } catch { break; }
                     guard++;
@@ -310,31 +322,164 @@ public static class UactWinNative {
         return res;
     }
 
+    private static readonly object _printLock = new object();
+    private static readonly HashSet<long> _stuckPrintHwnds = new HashSet<long>();
+    private static int _stuckPrintCount = 0;
+
+    private static bool IsWindowUnoccludedOnScreen(IntPtr hwnd, RECT rc) {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+        int w = rc.Right - rc.Left;
+        int h = rc.Bottom - rc.Top;
+        if (w <= 4 || h <= 4) return false;
+        // Always probe 5 interior points (even if foreground) so topmost overlays are never captured as target
+        int[,] pts = new int[,] {
+            { rc.Left + w / 2, rc.Top + h / 2 },
+            { rc.Left + w / 4, rc.Top + h / 4 },
+            { rc.Left + (w * 3) / 4, rc.Top + h / 4 },
+            { rc.Left + w / 4, rc.Top + (h * 3) / 4 },
+            { rc.Left + (w * 3) / 4, rc.Top + (h * 3) / 4 }
+        };
+        for (int i = 0; i < 5; i++) {
+            POINT pt;
+            pt.X = pts[i, 0];
+            pt.Y = pts[i, 1];
+            IntPtr hit = WindowFromPoint(pt);
+            if (hit == IntPtr.Zero) return false;
+            IntPtr root = GetAncestor(hit, GA_ROOT);
+            if (root != hwnd && hit != hwnd) return false;
+        }
+        return true;
+    }
+
+    private static ImageFormat ImageFormatForPath(string outPath) {
+        string ext = Path.GetExtension(outPath).ToLowerInvariant();
+        if (ext == ".png") return ImageFormat.Png;
+        if (ext == ".jpg" || ext == ".jpeg") return ImageFormat.Jpeg;
+        throw new Exception("invalid_args: Desktop screenshot only supports .png, .jpg, or .jpeg");
+    }
+
+    private static bool IsMostlyBlack(Bitmap bmp) {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        if (w <= 2 || h <= 2) return true;
+        for (int iy = 1; iy <= 3; iy++) {
+            for (int ix = 1; ix <= 3; ix++) {
+                Color c = bmp.GetPixel((w * ix) / 4, (h * iy) / 4);
+                if (c.R > 3 || c.G > 3 || c.B > 3) return false;
+            }
+        }
+        return true;
+    }
+
+    private static long CaptureViaScreenCopy(RECT rc, string outPath, ImageFormat fmt) {
+        int w = Math.Max(1, rc.Right - rc.Left);
+        int h = Math.Max(1, rc.Bottom - rc.Top);
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.CopyFromScreen(rc.Left, rc.Top, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
+            }
+            if (IsMostlyBlack(bmp)) {
+                throw new Exception("screenshot_failed: CopyFromScreen returned blank/black frame");
+            }
+            bmp.Save(outPath, fmt);
+        }
+        return new FileInfo(outPath).Length;
+    }
+
+    private static byte[] TryPrintWindowBytes(IntPtr hwnd, int w, int h, ImageFormat fmt, int timeoutMs) {
+        long hwndKey = hwnd.ToInt64();
+        lock (_printLock) {
+            if (_stuckPrintHwnds.Contains(hwndKey) || _stuckPrintCount >= 2) {
+                return null;
+            }
+            _stuckPrintHwnds.Add(hwndKey);
+            _stuckPrintCount++;
+        }
+
+        byte[] resultBytes = null;
+        var worker = new Thread(() => {
+            try {
+                using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+                    bool ok = false;
+                    using (var g = Graphics.FromImage(bmp)) {
+                        IntPtr hdc = g.GetHdc();
+                        try {
+                            ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                            if (!ok) ok = PrintWindow(hwnd, hdc, 0);
+                        } finally {
+                            g.ReleaseHdc(hdc);
+                        }
+                    }
+                    if (ok && !IsMostlyBlack(bmp)) {
+                        using (var ms = new MemoryStream()) {
+                            bmp.Save(ms, fmt);
+                            resultBytes = ms.ToArray();
+                        }
+                    }
+                }
+            } catch {} finally {
+                lock (_printLock) {
+                    _stuckPrintHwnds.Remove(hwndKey);
+                    if (_stuckPrintCount > 0) _stuckPrintCount--;
+                }
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        if (!worker.Join(timeoutMs)) return null;
+        return resultBytes;
+    }
+
     public static long CaptureWindowScreenshot(IntPtr hwnd, string outPath) {
+        string method;
+        return CaptureWindowScreenshot(hwnd, outPath, false, out method);
+    }
+
+    public static long CaptureWindowScreenshot(IntPtr hwnd, string outPath, bool foreground, out string method) {
+        if (!IsWindow(hwnd)) throw new Exception("window_not_found: Window handle no longer exists");
+        ImageFormat fmt = ImageFormatForPath(outPath);
+        string dir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        if (foreground) {
+            EnsureForeground(hwnd);
+            Thread.Sleep(150);
+        }
+
         RECT rc;
         if (!GetWindowRect(hwnd, out rc)) throw new Exception("screenshot_failed: GetWindowRect failed");
         int w = Math.Max(1, rc.Right - rc.Left);
         int h = Math.Max(1, rc.Bottom - rc.Top);
 
-        string dir = Path.GetDirectoryName(outPath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
-            using (var g = Graphics.FromImage(bmp)) {
-                IntPtr hdc = g.GetHdc();
-                try {
-                    bool ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
-                    if (!ok) PrintWindow(hwnd, hdc, 0);
-                } finally {
-                    g.ReleaseHdc(hdc);
-                }
-            }
-            string ext = Path.GetExtension(outPath).ToLowerInvariant();
-            ImageFormat fmt = ImageFormat.Png;
-            if (ext == ".jpg" || ext == ".jpeg") fmt = ImageFormat.Jpeg;
-            bmp.Save(outPath, fmt);
+        // Only use CopyFromScreen when 5-point hit test proves the target window is actually unoccluded on screen
+        if (IsWindowUnoccludedOnScreen(hwnd, rc)) {
+            method = foreground ? "copy_from_screen_fg" : "copy_from_screen";
+            return CaptureViaScreenCopy(rc, outPath, fmt);
         }
-        return new FileInfo(outPath).Length;
+
+        // Occluded or minimized window: try bounded PrintWindow without stealing foreground focus
+        byte[] pwBytes = TryPrintWindowBytes(hwnd, w, h, fmt, 4000);
+        if (pwBytes != null && pwBytes.Length > 0) {
+            File.WriteAllBytes(outPath, pwBytes);
+            method = "print_window";
+            return pwBytes.Length;
+        }
+
+        if (foreground) {
+            throw new Exception("screenshot_failed: Window remained occluded after foreground attempt and PrintWindow failed");
+        }
+        throw new Exception("screenshot_failed: Occluded window could not be captured via PrintWindow (retry with --foreground)");
+    }
+
+    public static Dictionary<string, object> CaptureWindowOnly(long hwndVal, string screenshotPath, bool foreground) {
+        IntPtr hwnd = new IntPtr(hwndVal);
+        string method;
+        long bytes = CaptureWindowScreenshot(hwnd, screenshotPath, foreground, out method);
+        var res = new Dictionary<string, object>();
+        res["screenshotPath"] = screenshotPath;
+        res["screenshotBytes"] = bytes;
+        res["method"] = method;
+        return res;
     }
 
     private static AutomationElement ResolveElement(string token) {
@@ -611,6 +756,12 @@ while ($true) {
                 $maxN = if ($p.maxElements) { [int]$p.maxElements } else { 400 }
                 $shot = if ($p.screenshotPath) { [string]$p.screenshotPath } else { '' }
                 $result = [UactWinNative]::SnapWindow($hwnd, $maxN, $shot)
+            }
+            'capture_window' {
+                $hwnd = [long]$p.windowId
+                $shot = if ($p.screenshotPath) { [string]$p.screenshotPath } else { '' }
+                $fg   = if ($p.foreground) { [bool]$p.foreground } else { $false }
+                $result = [UactWinNative]::CaptureWindowOnly($hwnd, $shot, $fg)
             }
             'click' {
                 $hwnd = [long]$p.windowId

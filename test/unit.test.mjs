@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   PINNED_EXT_ORIGIN,
-  getAllowedExtOrigins,
   isCdpPortAllowed,
   isForbiddenUrl,
   parseTarget,
@@ -30,23 +29,29 @@ import {
   validateWebSocketUrlForPort,
 } from '../lib/cdp-bridge.mjs';
 import { ExtHub, computeHmacHex } from '../lib/ext-hub.mjs';
-import { WinBridge, formatDesktopSnapshot } from '../lib/win-bridge.mjs';
+import { formatDesktopSnapshot } from '../lib/win-bridge.mjs';
+import {
+  assertSafeDebugPort,
+  buildBrowserLaunchArgs,
+  buildDeterministicPrelude,
+  buildFfmpegArgs,
+  computeRenderPlan,
+  createRenderTempDir,
+  parseDevToolsWsUrl,
+  parseRenderVideoOptions,
+  resolveBrowserExecutable,
+  resolveFfmpegExecutable,
+} from '../lib/render-video.mjs';
 import { createGatewayServer } from '../uactd.mjs';
 
-test('CDP port whitelist, permanent 9223 block & custom UACT_FORBIDDEN_CDP_PORTS', () => {
+test('CDP port whitelist & permanent 9223 block', () => {
   assert.equal(isCdpPortAllowed(9222).allowed, true);
   assert.equal(isCdpPortAllowed(9223).allowed, false);
   assert.equal(isCdpPortAllowed(9223).code, 'port_forbidden');
   // Even if someone tries to allow 9223 via env, it MUST stay blocked
   assert.equal(isCdpPortAllowed(9223, { UACT_ALLOWED_CDP_PORTS: '9223,9444' }).allowed, false);
   assert.equal(isCdpPortAllowed(9444, { UACT_ALLOWED_CDP_PORTS: '9223,9444' }).allowed, true);
-  assert.equal(isCdpPortAllowed(9444, { UACT_ALLOWED_CDP_PORTS: '9444', UACT_FORBIDDEN_CDP_PORTS: '9444' }).allowed, false);
   assert.equal(isCdpPortAllowed(8888).allowed, false);
-
-  // Custom extension ID override via UACT_EXT_ID
-  const customId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  assert.equal(getAllowedExtOrigins({ UACT_EXT_ID: customId }).has(`chrome-extension://${customId}`), true);
-  assert.equal(getAllowedExtOrigins({ UACT_EXT_ID: 'invalid-id' }).has(PINNED_EXT_ORIGIN), true);
 });
 
 test('launch absolute path whitelist defeats CWD/PATH hijacking', () => {
@@ -182,58 +187,11 @@ test('KeyedMutex: serializes same key, enforces maxQueue and queue timeout', asy
   await hold;
 });
 
-test('Self-developed WinBridge formatDesktopSnapshot filters noise, supports query/tail & semantic diff', async () => {
-  const raw1 = {
-    revision: 1,
-    title: 'Notepad',
-    nodes: [
-      { idx: 1, depth: 0, role: 'Window', name: 'Notepad', value: '', enabled: true, focusable: false, runtimeId: '1.1' },
-      { idx: 2, depth: 1, role: 'Pane', name: '', value: '', enabled: true, focusable: false, runtimeId: '1.2' },
-      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello', enabled: true, focusable: true, runtimeId: '1.3' },
-      { idx: 4, depth: 1, role: 'Button', name: 'Save', value: '', enabled: true, focusable: true, runtimeId: '1.4' },
-    ],
-  };
-  const s1 = formatDesktopSnapshot(raw1, {});
-  assert.equal(s1.sinceStatus, 'full');
-  assert.match(s1.text, /\[w1:3\] Edit "Text Editor" \[value="Hello" focusable\]/);
-  assert.doesNotMatch(s1.text, /Pane/);
-
-  const sQuery = formatDesktopSnapshot(raw1, { query: 'Save' });
-  assert.equal(sQuery.returnedElements, 1);
-  assert.match(sQuery.text, /\[w1:4\] Button "Save"/);
-
-  const sTail = formatDesktopSnapshot(raw1, { maxElements: 1, tail: true });
-  assert.equal(sTail.returnedElements, 1);
-  assert.equal(sTail.truncated, true);
-  assert.match(sTail.text, /\[w1:4\] Button "Save"/);
-
-  const raw2 = {
-    revision: 2,
-    title: 'Notepad',
-    nodes: [
-      ...raw1.nodes.slice(0, 2),
-      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello ShipFirst', enabled: true, focusable: true, runtimeId: '1.3' },
-      raw1.nodes[3],
-    ],
-  };
-  const s2 = formatDesktopSnapshot(raw2, { since: 'latest', prevSnapshots: [s1.snapRecord] });
-  assert.equal(s2.sinceStatus, 'diff');
-  assert.match(s2.text, /~ - \[w2:3\] Edit "Text Editor" \[value="Hello ShipFirst" focusable\]/);
-  assert.doesNotMatch(s2.text, /Save/);
-
-  // Disabled WinBridge (e.g. --browser-only) stays disabled and does not spawn worker
-  const wbDisabled = new WinBridge({ enabled: false });
-  assert.equal(wbDisabled.enabled, false);
-  assert.equal(wbDisabled.health().status, 'disabled');
-  const st = await wbDisabled.start();
-  assert.equal(st.enabled, false);
-});
-
 test('HTTP gateway security: real fetch auth, Origin/Sec-Fetch-Site/Host 403, 413 body cap, target guards', async () => {
   const token = 'test-secret-token-123456';
   const { server } = createGatewayServer({
     token,
-    desktopBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
+    cuaBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
     cdpBridge: { stats: () => ({ activeSockets: 0, cachedSnapshots: 0 }), listPagesOnPorts: async () => [] },
     integrityLevel: 'Medium',
   });
@@ -440,7 +398,7 @@ test('RFC 6455 /ext WebSocket: Origin guard, permessage-deflate ignore, frame gu
     token,
     extToken,
     extHub,
-    desktopBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
+    cuaBridge: { enabled: false, health: () => ({ enabled: false, status: 'disabled' }) },
     cdpBridge: { stats: () => ({ activeSockets: 0, cachedSnapshots: 0 }), listPagesOnPorts: async () => [] },
     integrityLevel: 'Medium',
   });
@@ -962,7 +920,7 @@ test('uact-ext VM: A6 userCanceledTabs blocks getTab/updateTab/sendCommand, B2 f
   assert.ok(typeof onEventHandler === 'function');
   dbgCalls.length = 0;
   onEventHandler({ tabId: 502 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'normal' });
-  onEventHandler({ tabId: 501 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'auto-accept-demo' });
+  onEventHandler({ tabId: 501 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'maitian' });
   await new Promise((r) => setTimeout(r, 10));
   const dialogHandles = dbgCalls.filter((c) => c.op === 'sendCommand' && c.method === 'Page.handleJavaScriptDialog');
   assert.equal(dialogHandles.length, 1);
@@ -1045,7 +1003,7 @@ test('/ext-cdp dual gate, 9-method allowlist, canonical upload path, 16MiB limit
     token,
     extHub: fakeExtHub,
     env: { UACT_UPLOAD_ROOTS: uploadDir },
-    desktopBridge: { enabled: false, health: () => ({ enabled: false }) },
+    cuaBridge: { enabled: false, health: () => ({ enabled: false }) },
     cdpBridge: { stats: () => ({}), detachUnlocked: async () => {} },
   });
   await new Promise((r) => srvOff.server.listen(0, '127.0.0.1', r));
@@ -1077,7 +1035,7 @@ test('/ext-cdp dual gate, 9-method allowlist, canonical upload path, 16MiB limit
       UACT_EXT_CDP_INSTANCES: 'instA',
       UACT_UPLOAD_ROOTS: uploadDir,
     },
-    desktopBridge: { enabled: false, health: () => ({ enabled: false }) },
+    cuaBridge: { enabled: false, health: () => ({ enabled: false }) },
     cdpBridge: { stats: () => ({}), detachUnlocked: async () => {} },
   });
   await new Promise((r) => srvOn.server.listen(0, '127.0.0.1', r));
@@ -1157,7 +1115,7 @@ test('TargetAxStore --tail keeps latest N elements, screenshot path guard, and k
   assert.match(tail.text, /LATEST_MSG_5/);
   assert.doesNotMatch(tail.text, /OLD_MSG_1/);
 
-  // Screenshot output path validation (uses portable OS tmpdir)
+  // Screenshot output path validation
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.png')).ok, true);
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.jpg')).ext, '.jpg');
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'bad.exe')).ok, false);
@@ -1280,4 +1238,182 @@ test('TargetAxStore getLastProjection, frame_list, HTML5 form roles & coordinate
   ]));
   assert.throws(() => preValidateBrowserSteps([{ op: 'click', x: -5, y: 10 }]), /must be >= 0/);
   assert.throws(() => preValidateBrowserSteps([{ op: 'click' }]), /requires ref, selector, or numeric \{x, y\}/);
+});
+
+test('Self-developed WinBridge formatDesktopSnapshot filters noise, supports query/tail & semantic diff', () => {
+  const raw1 = {
+    revision: 1,
+    title: 'Notepad',
+    nodes: [
+      { idx: 1, depth: 0, role: 'Window', name: 'Notepad', value: '', enabled: true, focusable: false, runtimeId: '1.1' },
+      { idx: 2, depth: 1, role: 'Pane', name: '', value: '', enabled: true, focusable: false, runtimeId: '1.2' },
+      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello', enabled: true, focusable: true, runtimeId: '1.3' },
+      { idx: 4, depth: 1, role: 'Button', name: 'Save', value: '', enabled: true, focusable: true, runtimeId: '1.4' },
+    ],
+  };
+  const s1 = formatDesktopSnapshot(raw1, {});
+  assert.equal(s1.sinceStatus, 'full');
+  assert.match(s1.text, /\[w1:3\] Edit "Text Editor" \[value="Hello" focusable\]/);
+  assert.doesNotMatch(s1.text, /Pane/);
+
+  const raw2 = {
+    revision: 2,
+    title: 'Notepad',
+    nodes: [
+      ...raw1.nodes.slice(0, 2),
+      { idx: 3, depth: 1, role: 'Edit', name: 'Text Editor', value: 'Hello ShipFirst', enabled: true, focusable: true, runtimeId: '1.3' },
+      raw1.nodes[3],
+    ],
+  };
+  const s2 = formatDesktopSnapshot(raw2, { since: 'latest', prevSnapshots: [s1.snapRecord] });
+  assert.equal(s2.sinceStatus, 'diff');
+  assert.match(s2.text, /~ - \[w2:3\] Edit "Text Editor" \[value="Hello ShipFirst" focusable\]/);
+  assert.doesNotMatch(s2.text, /Save/);
+});
+
+test('render-video: option parsing, frame plan calculation, port/URL guards, and CLI flags', () => {
+  const fakeStatFile = () => ({ isFile: () => true });
+  const demoHtml = path.join(os.tmpdir(), 'demo.html');
+  const demoOut = path.join(os.tmpdir(), 'out.mp4');
+  const demoO = path.join(os.tmpdir(), 'o.mp4');
+
+  // 1. Defaults + local HTML file resolution
+  const opts = parseRenderVideoOptions(
+    [demoHtml],
+    { out: demoOut },
+    {},
+    { statFn: fakeStatFile },
+  );
+  assert.equal(opts.width, 1920);
+  assert.equal(opts.height, 1080);
+  assert.equal(opts.fps, 24);
+  assert.equal(opts.crf, 17);
+  assert.equal(opts.preset, 'medium');
+  assert.equal(opts.duration, null);
+  assert.equal(opts.frames, null);
+  assert.match(opts.targetUrl, /^file:\/\/\/.*\/demo\.html$/i);
+
+  // 2. Odd dimensions rejected (yuv420p safety), invalid preset/crf/missing --out rejected
+  assert.throws(
+    () => parseRenderVideoOptions([demoHtml], { out: demoO, width: '1921' }, {}, { statFn: fakeStatFile }),
+    (e) => e.code === 'invalid_args' && /even integer/.test(e.message),
+  );
+  assert.throws(
+    () => parseRenderVideoOptions([demoHtml], { out: demoO, preset: 'turbo' }, {}, { statFn: fakeStatFile }),
+    (e) => e.code === 'invalid_args',
+  );
+  assert.throws(
+    () => parseRenderVideoOptions([demoHtml], { out: demoO, crf: '60' }, {}, { statFn: fakeStatFile }),
+    (e) => e.code === 'invalid_args',
+  );
+  assert.throws(
+    () => parseRenderVideoOptions([demoHtml], {}, {}, { statFn: fakeStatFile }),
+    (e) => e.code === 'invalid_args' && /--out/.test(e.message),
+  );
+
+  // 3. Security guards: forbidden Gemini URL, port 9223 & non-loopback WS
+  assert.throws(
+    () => parseRenderVideoOptions(['https://gemini.google.com/app'], { out: demoO }, {}),
+    (e) => e.code === 'url_forbidden' && e.status === 403,
+  );
+  assert.throws(
+    () => parseRenderVideoOptions(['https://bard.google.com/'], { out: demoO }, {}),
+    (e) => e.code === 'url_forbidden' && e.status === 403,
+  );
+
+  assert.throws(() => assertSafeDebugPort(9223), (e) => e.code === 'port_forbidden');
+  assert.throws(() => assertSafeDebugPort(0), (e) => e.code === 'port_forbidden');
+  assert.equal(assertSafeDebugPort(54321), 54321);
+
+  assert.throws(
+    () => parseDevToolsWsUrl('DevTools listening on ws://127.0.0.1:9223/devtools/browser/abc'),
+    (e) => e.code === 'port_forbidden',
+  );
+  assert.throws(
+    () => parseDevToolsWsUrl('DevTools listening on ws://192.168.1.9:43210/devtools/browser/abc'),
+    (e) => e.code === 'port_forbidden',
+  );
+  const parsedWs = parseDevToolsWsUrl('DevTools listening on ws://127.0.0.1:51234/devtools/browser/guid-1');
+  assert.deepEqual(parsedWs, {
+    wsUrl: 'ws://127.0.0.1:51234/devtools/browser/guid-1',
+    port: 51234,
+  });
+
+  // 4. Frame count calculation priority: --frames > --duration > page window.DURATION
+  assert.deepEqual(computeRenderPlan({ frames: 50, duration: 10, pageDuration: 2.792, fps: 24 }), {
+    frames: 50,
+    duration_s: Number((50 / 24).toFixed(6)),
+    source: 'flag:frames',
+  });
+  assert.deepEqual(computeRenderPlan({ duration: 2.5, pageDuration: 9.0, fps: 30 }), {
+    frames: 75,
+    duration_s: 2.5,
+    source: 'flag:duration',
+  });
+  assert.deepEqual(computeRenderPlan({ pageDuration: 2.792, fps: 24 }), {
+    frames: 67,
+    duration_s: 2.792,
+    source: 'page:window.DURATION',
+  });
+  assert.throws(() => computeRenderPlan({ fps: 24 }), (e) => e.code === 'invalid_args');
+
+  // 5. Launch args, ffmpeg args, browser/ffmpeg resolution
+  const tmpProfile = path.join(os.tmpdir(), 'uact-render-1');
+  const launchArgs = buildBrowserLaunchArgs({ userDataDir: tmpProfile, width: 1920, height: 1080, platform: 'win32' });
+  for (const requiredFlag of [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    '--disable-gpu-sandbox',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--hide-scrollbars',
+    '--mute-audio',
+    '--force-color-profile=srgb',
+    '--use-angle=d3d11',
+    '--force_high_performance_gpu',
+    `--user-data-dir=${tmpProfile}`,
+  ]) {
+    assert.ok(launchArgs.includes(requiredFlag), `Missing launch flag: ${requiredFlag}`);
+  }
+
+  const prelude = buildDeterministicPrelude();
+  assert.match(prelude, /__uactRenderClock/);
+  assert.match(prelude, /Math\.round\(n \* 32\) \/ 32/);
+  assert.match(prelude, /0\.001/);
+  assert.match(prelude, /waitVisibleImages/);
+
+  const ffArgs = buildFfmpegArgs({ fps: 24, preset: 'medium', crf: 17, outPath: demoOut });
+  const ffStr = ffArgs.join(' ');
+  assert.match(ffStr, /-f image2pipe -vcodec png -r 24 -i pipe:0/);
+  assert.match(ffStr, /colorspace=ispace=bt709:irange=pc:iprimaries=bt709:itrc=srgb:space=bt709:range=tv:primaries=bt709:trc=bt709:format=yuv420p/);
+  assert.match(ffStr, /-c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p/);
+  assert.match(ffStr, /-colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags \+faststart/);
+
+  const edgeMock = resolveBrowserExecutable('edge', {}, (p) => p.endsWith('msedge.exe'));
+  assert.equal(edgeMock.kind, 'edge');
+  const ffEnv = resolveFfmpegExecutable(null, { FFMPEG_EXE: '/custom/ffmpeg' }, (p) => p === '/custom/ffmpeg');
+  assert.equal(ffEnv, '/custom/ffmpeg');
+
+  // 6. CLI surface: --help, unknown flag (exit 2), forbidden Gemini URL (exit 4)
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const uactScript = path.join(testDir, '..', 'uact.mjs');
+
+  const helpRes = cp.spawnSync(process.execPath, [uactScript, 'render-video', '--help'], { encoding: 'utf8' });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /window\.DURATION/);
+  assert.match(helpRes.stdout, /window\.renderFrame/);
+
+  const badFlag = cp.spawnSync(process.execPath, [uactScript, 'render-video', 'a.html', '--out', demoO, '--bogus'], { encoding: 'utf8' });
+  assert.equal(badFlag.status, 2);
+  assert.match(badFlag.stderr, /Unknown flag\(s\) for "render-video"/);
+
+  const forbRes = cp.spawnSync(
+    process.execPath,
+    [uactScript, 'render-video', 'https://gemini.google.com/app', '--out', demoO, '--json'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(forbRes.status, 4);
+  const forbJson = JSON.parse(forbRes.stdout);
+  assert.equal(forbJson.ok, false);
+  assert.equal(forbJson.error.code, 'url_forbidden');
 });

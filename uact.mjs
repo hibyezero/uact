@@ -1,15 +1,21 @@
-#!/usr/bin/env node
 import cp from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PORT,
   EXIT_CODES,
+  MAX_WAIT_HUMAN_MS,
   errorCodeToExitCode,
   getRuntimePaths,
+  readAliases,
+  validateAliasName,
+  writeAliases,
 } from './lib/config.mjs';
+import {
+  parseRenderVideoOptions,
+  renderVideo,
+} from './lib/render-video.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,21 +105,33 @@ const BOOLEAN_FLAGS = new Set([
   'tail',
   'forms',
   'no-snap',
+  'active',
+  'hud',
+  'force',
+  'auto-front-on-block',
+  'no-auto-front',
   'help',
 ]);
 
 const ALLOWED_FLAGS_BY_CMD = {
   daemon: new Set(['port', 'browser-only', 'json']),
   health: new Set(['json']),
-  targets: new Set(['ports', 'no-ext', 'app', 'pid', 'on-screen', 'session', 'json']),
-  'open-tab': new Set(['instance', 'json']),
-  'close-tab': new Set(['json']),
+  alias: new Set(['json']),
+  targets: new Set(['ports', 'no-ext', 'instance', 'app', 'pid', 'on-screen', 'session', 'json']),
+  'open-tab': new Set(['instance', 'active', 'hud', 'json']),
+  'close-tab': new Set(['force', 'json']),
   detach: new Set(['json']),
+  takeover: new Set(['reason', 'json']),
+  resume: new Set(['json']),
+  ownership: new Set(['json']),
+  'bring-to-front': new Set(['json']),
+  'wait-human': new Set(['reason', 'until-text', 'timeout', 'no-auto-front', 'json']),
+  verify: new Set(['checks-json', 'checks-file', 'stdin', 'stable-samples', 'timeout', 'json']),
   snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
-  shot: new Set(['session', 'timeout', 'json']),
-  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'foreground', 'observe', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
-  click: new Set(['selector', 'human', 'foreground', 'observe', 'json']),
-  fill: new Set(['selector', 'human', 'foreground', 'observe', 'json']),
+  shot: new Set(['foreground', 'session', 'timeout', 'json']),
+  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
+  click: new Set(['selector', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
+  fill: new Set(['selector', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
   key: new Set(['human', 'foreground', 'observe', 'json']),
   press: new Set(['human', 'foreground', 'observe', 'json']),
   hotkey: new Set(['human', 'foreground', 'observe', 'json']),
@@ -121,6 +139,20 @@ const ALLOWED_FLAGS_BY_CMD = {
   upload: new Set(['ref', 'selector', 'trigger-ref', 'trigger-selector', 'files', 'human', 'json']),
   launch: new Set(['minimized', 'json']),
   kill: new Set(['json']),
+  'render-video': new Set([
+    'out',
+    'width',
+    'height',
+    'fps',
+    'duration',
+    'frames',
+    'crf',
+    'preset',
+    'ffmpeg',
+    'browser',
+    'timeout',
+    'json',
+  ]),
 };
 
 function parseFlags(argv) {
@@ -233,7 +265,7 @@ async function handleDaemon(sub, flags) {
     printOutput(res.data, {
       asJson,
       formatter: (d) =>
-        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
+        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
     });
     return;
   }
@@ -296,8 +328,10 @@ async function handleDaemon(sub, flags) {
       if (res.ok && res.data?.pid === child.pid) {
         printOutput(res.data, {
           asJson,
-          formatter: (d) =>
-            `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'}) extId=${d.ext?.extId || '?'}`,
+          formatter: (d) => {
+            const dt = d.desktop || d.cua;
+            return `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.version || '?'}) extId=${d.ext?.extId || '?'}`;
+          },
         });
         return;
       }
@@ -314,7 +348,7 @@ async function handleDaemon(sub, flags) {
           {
             ok: false,
             error: {
-              code: isIso ? 'isolated_desktop' : 'desktop_down',
+              code: isIso ? 'isolated_desktop' : 'cua_down',
               message: `uactd exited early during startup. ${logTail}`,
             },
           },
@@ -336,31 +370,40 @@ async function handleDaemon(sub, flags) {
 }
 
 function usage() {
-  return `uact v2 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) + Raw CDP CLI
+  return `uact v2.5 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
 Usage (recommended: node uact.mjs ...):
   uact health [--json]
-  uact targets [--ports 9222,9332] [--no-ext] [--app <name>] [--pid <n>] [--on-screen] [--json]
-  uact open-tab <httpUrl> [--instance <id>] [--json]
-  uact close-tab <extTarget> [--json]
+  uact alias set <name> <instanceId> | list | rm <name> [--json]
+  uact targets [--ports 9222,9332] [--no-ext] [--instance <nameOrId>] [--app <name>] [--pid <n>] [--on-screen] [--json]
+  uact open-tab <httpUrl> [--instance <nameOrId>] [--active] [--hud] [--json]
+  uact close-tab <extTarget> [--force] [--json]
   uact detach <extTarget|cdpTarget> [--json]
+  uact takeover <extTarget|cdpTarget> [--reason <str>] [--json]
+  uact resume <extTarget|cdpTarget> [--json]
+  uact ownership [extTarget|cdpTarget] [--json]
+  uact bring-to-front <extTarget> [--json]
+  uact wait-human <extTarget|cdpTarget> [--reason <str>] [--until-text <str>] [--timeout <ms>] [--no-auto-front] [--json]
+  uact verify <extTarget|cdpTarget> (--checks-json '<json>' | --checks-file <path> | --stdin) [--stable-samples <n>] [--timeout <ms>] [--json]
   uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--json]
   uact shot <target> [outPath] [--json]
   uact key|press <target> <key> [--human] [--observe] [--json]
   uact hotkey <target> <Control+a|...> [--human] [--observe] [--json]
-  uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--delay-ms <n>] [--json]
+  uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--delay-ms <n>] [--json]
   uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
   uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
-  uact click <target> <refOrToken> [--selector <css>] [--human] [--foreground] [--observe] [--json]
-  uact fill <target> <refOrToken> <value> [--selector <css>] [--human] [--observe] [--json]
+  uact click <target> <refOrToken> [--selector <css>] [--hold-ms <n>] [--human] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--json]
+  uact fill <target> <refOrToken> <value> [--selector <css>] [--human] [--observe] [--hud] [--auto-front-on-block] [--json]
   uact launch <app> [--minimized] [--json]
   uact kill <pid> [--json]
+  uact render-video <htmlPathOrUrl> --out <out.mp4> [--width 1920] [--height 1080] [--fps 24] [--duration <sec>] [--frames <n>] [--crf 17] [--preset medium] [--ffmpeg <path>] [--browser <chrome|edge|path>] [--json]
   uact daemon start|stop|status|restart [--port ${DEFAULT_PORT}] [--browser-only] [--json]
 
 Browser --steps ops (for "uact act <ext|cdp> --steps '<json>'"):
-  {"op":"click","ref":"..."} | {"op":"fill","ref":"...","value":"..."} | {"op":"type","text":"..."}
+  {"op":"click","ref":"...","holdMs":0} | {"op":"fill","ref":"...","value":"..."} | {"op":"type","text":"..."}
   {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText")
   {"op":"navigate","url":"https://..."} | {"op":"reload"} | {"op":"wait","ms":1000}
   {"op":"wait_text","text":"已成功提交|Thank you","timeoutMs":10000} | {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
+  {"op":"verify","checks":[{"type":"url_contains","value":"/done"}],"stableSamples":2,"timeoutMs":5000}
   {"op":"key","key":"Enter"} | {"op":"hotkey","keys":["Control","a"]} | {"op":"scroll","deltaY":500}
 Run "uact <command> --help" for per-command details.
 `;
@@ -396,8 +439,8 @@ Tip: Use --trigger-ref on visible upload buttons (even with pointer-events:none 
   snap: `Usage: uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max-elements <n>|--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--timeout <n>] [--json]
 Note: Use --forms to keep ONLY interactive form controls/labels (huge token saver); --frame iframe/main/0/1/<substr> filters frames; --tail keeps latest N elements from bottom; --no-snap with --screenshot skips AX tree capture.
 `,
-  shot: `Usage: uact shot <target> [outPath] [--timeout <n>] [--json]
-Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png).
+  shot: `Usage: uact shot <target> [outPath] [--foreground] [--timeout <n>] [--json]
+Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png). For occluded GPU/Electron windows, pass --foreground.
 `,
   key: `Usage: uact key <target> <key> [--human] [--foreground] [--observe] [--json] (alias: press)
 Example: uact key ext:abc:123 Enter
@@ -407,8 +450,27 @@ Example: uact key ext:abc:123 Enter
   hotkey: `Usage: uact hotkey <target> <k1+k2|k1 k2> [--human] [--foreground] [--observe] [--json]
 Example: uact hotkey ext:abc:123 Control+a
 `,
-  'close-tab': `Usage: uact close-tab <extTarget> [--json]
-Closes a managed tab inside the "UACT" TabGroup (detaches debugger first). Refuses ungrouped or user-canceled tabs.
+  'close-tab': `Usage: uact close-tab <extTarget> [--force] [--json]
+Closes a managed tab inside the "UACT" TabGroup (detaches debugger first). Refuses ungrouped, user-canceled, or user-added tabs (pass --force for user-added tabs).
+`,
+  alias: `Usage:
+  uact alias set <name> <instanceId> [--json]
+  uact alias list [--json]
+  uact alias rm <name> [--json]
+Maps human-friendly browser names (e.g. big/small) to uact-ext instanceIds. Explicit --instance never falls back to another browser when offline (503).
+`,
+  'wait-human': `Usage: uact wait-human <extTarget|cdpTarget> [--reason <str>] [--until-text <str>] [--timeout <ms>] [--no-auto-front] [--json]
+Brings tab to front, shows orange HUD takeover pill, sets user_in_control, and polls lock-free (up to 300000ms) until user clicks [▶ 继续], runs "uact resume", or --until-text appears.
+`,
+  verify: `Usage: uact verify <extTarget|cdpTarget> (--checks-json '<json>' | --checks-file <path> | --stdin) [--stable-samples <1..5>] [--timeout <ms>] [--json]
+Evaluates 1-8 AND predicates (url_contains | text_contains | text_absent | selector_exists | selector_absent) in isolated world with navigation tolerance and strict tri-state (satisfied/unsatisfied/unknown).
+`,
+  'render-video': `Usage: uact render-video <htmlPathOrUrl> --out <out.mp4> [--width 1920] [--height 1080] [--fps 24] [--duration <sec>] [--frames <n>] [--crf 17] [--preset medium] [--ffmpeg <path>] [--browser <chrome|edge|path>] [--timeout <ms>] [--json]
+
+Zero-dependency deterministic offscreen HTML-to-MP4 renderer (isolated headless Chrome/Edge + native CDP + ffmpeg pipe).
+  - Does NOT require uactd daemon, does NOT touch desktop Chrome or port 9223, writes zero temp files to C: drive.
+  - HTML contract: optional window.DURATION (auto-calculates frames = round(DURATION * fps)), optional window.renderFrame(t), optional window.__renderReady / window.__ready / window.__bootError.
+  - Defaults: 1920x1080, 24fps, crf=17, preset=medium, yuv420p bt709 +faststart.
 `,
 };
 
@@ -439,6 +501,77 @@ async function main() {
     return;
   }
 
+  if (cmd === 'render-video') {
+    try {
+      const opts = parseRenderVideoOptions(pos, flags);
+      const result = await renderVideo(opts);
+      printOutput(result, {
+        asJson,
+        formatter: (d) =>
+          `RENDERED out=${d.out} ${d.width}x${d.height}@${d.fps}fps frames=${d.frames} duration=${d.duration_s}s wall=${d.wall_sec}s browser=${d.browser} bytes=${d.bytes}`,
+      });
+      return;
+    } catch (err) {
+      return failAndExit(
+        { ok: false, error: { code: err?.code || 'render_error', message: err?.message || String(err) } },
+        err?.status || 500,
+        asJson,
+      );
+    }
+  }
+
+  if (cmd === 'alias') {
+    const sub = pos[0] || 'list';
+    const runtimeDir = process.env.UACT_RUNTIME_DIR || undefined;
+    if (sub === 'list') {
+      const aliases = readAliases(runtimeDir);
+      printOutput({ ok: true, aliases }, {
+        asJson,
+        formatter: (d) => {
+          const entries = Object.entries(d.aliases || {});
+          if (entries.length === 0) return 'ALIASES (0): (none)';
+          return `ALIASES (${entries.length}):\n` + entries.map(([k, v]) => `  ${k} -> ${v}`).join('\n');
+        },
+      });
+      return;
+    }
+    if (sub === 'set') {
+      const name = pos[1];
+      const instId = pos[2];
+      if (!name || !instId || !validateAliasName(name) || !/^[a-zA-Z0-9_-]{4,32}$/.test(instId)) {
+        return failAndExit(
+          { ok: false, error: { code: 'invalid_args', message: 'Usage: uact alias set <name> <instanceId> (alphanumeric/_/-)' } },
+          400,
+          asJson,
+        );
+      }
+      const cur = readAliases(runtimeDir);
+      cur[name.trim()] = instId.trim();
+      const saved = writeAliases(cur, runtimeDir);
+      printOutput({ ok: true, name: name.trim(), instanceId: instId.trim(), aliases: saved }, {
+        asJson,
+        formatter: (d) => `ALIAS SET ${d.name} -> ${d.instanceId}`,
+      });
+      return;
+    }
+    if (sub === 'rm' || sub === 'delete' || sub === 'remove') {
+      const name = pos[1];
+      if (!name) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact alias rm <name>' } }, 400, asJson);
+      }
+      const cur = readAliases(runtimeDir);
+      const existed = Object.prototype.hasOwnProperty.call(cur, name);
+      delete cur[name];
+      const saved = writeAliases(cur, runtimeDir);
+      printOutput({ ok: true, removed: name, existed, aliases: saved }, {
+        asJson,
+        formatter: (d) => (d.existed ? `ALIAS REMOVED ${d.removed}` : `ALIAS NOT FOUND ${d.removed}`),
+      });
+      return;
+    }
+    return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown alias subcommand: ${sub}. Use set|list|rm` } }, 400, asJson);
+  }
+
   if (cmd === 'health') {
     const res = await apiCall('GET', '/health');
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
@@ -446,9 +579,13 @@ async function main() {
       asJson,
       formatter: (d) => {
         const instTags = Array.isArray(d.ext?.instances) && d.ext.instances.length > 0
-          ? `[${d.ext.instances.map((x) => `${x.instanceId}${x.browser ? `:${x.browser}` : ''}`).join(',')}]`
+          ? `[${d.ext.instances.map((x) => {
+              const aliasTag = Array.isArray(x.aliases) && x.aliases.length > 0 ? `(${x.aliases.join(',')})` : '';
+              return `${x.instanceId}${aliasTag}${x.browser ? `:${x.browser}` : ''}`;
+            }).join(',')}]`
           : '';
-        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${d.desktop?.status}(${d.desktop?.version || '?'},epoch=${d.desktop?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+        const dt = d.desktop || d.cua;
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
       },
     });
     return;
@@ -457,18 +594,121 @@ async function main() {
   if (cmd === 'open-tab') {
     const url = pos[0];
     if (!url) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact open-tab <httpUrl>' } }, 400, asJson);
-    const res = await apiCall('POST', '/open-tab', { url, instanceId: flags.instance ? String(flags.instance) : null });
+    const res = await apiCall('POST', '/open-tab', {
+      url,
+      instanceId: flags.instance ? String(flags.instance) : null,
+      active: Boolean(flags.active),
+      hud: Boolean(flags.hud),
+    });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
-    printOutput(res.data, { asJson, formatter: (d) => `OPENED ${d.target} (${d.url})` });
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => `OPENED ${d.target} (${d.url})${d.hud ? ' [hud]' : ''}`,
+    });
     return;
   }
 
   if (cmd === 'close-tab') {
     const target = pos[0];
     if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact close-tab <extTarget>' } }, 400, asJson);
-    const res = await apiCall('POST', '/close-tab', { target });
+    const res = await apiCall('POST', '/close-tab', { target, force: Boolean(flags.force) });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, { asJson, formatter: (d) => `CLOSED ${d.target}` });
+    return;
+  }
+
+  if (cmd === 'takeover') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact takeover <target>' } }, 400, asJson);
+    const res = await apiCall('POST', '/takeover', { target, ...(flags.reason ? { reason: String(flags.reason) } : {}) });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `TAKEOVER ${d.target} owner=${d.owner}` });
+    return;
+  }
+
+  if (cmd === 'resume') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact resume <target>' } }, 400, asJson);
+    const res = await apiCall('POST', '/resume', { target });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `RESUMED ${d.target} owner=${d.owner}` });
+    return;
+  }
+
+  if (cmd === 'ownership') {
+    const target = pos[0];
+    const route = target ? `/ownership?target=${encodeURIComponent(target)}` : '/ownership';
+    const res = await apiCall('GET', route);
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => {
+        if (d.target) return `OWNERSHIP ${d.target} owner=${d.owner}`;
+        const entries = Object.entries(d.ownership || {});
+        return entries.length === 0 ? 'OWNERSHIP: all tabs in agent control' : entries.map(([k, v]) => `${k} -> ${v}`).join('\n');
+      },
+    });
+    return;
+  }
+
+  if (cmd === 'bring-to-front') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact bring-to-front <extTarget>' } }, 400, asJson);
+    const res = await apiCall('POST', '/bring-to-front', { target });
+    if (!res.ok && res.data?.reason === 'ext_upgrade_required') {
+      printOutput(res.data, { asJson, formatter: (d) => `DEGRADED ${d.target || target} reason=${d.reason}` });
+      return;
+    }
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, { asJson, formatter: (d) => `FRONT ${d.target} focused=${d.focused} attentionDrawn=${d.attentionDrawn}` });
+    return;
+  }
+
+  if (cmd === 'wait-human') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact wait-human <target>' } }, 400, asJson);
+    const rawTimeout = flags.timeout ? Number.parseInt(String(flags.timeout), 10) : 120_000;
+    const timeoutMs = Math.min(MAX_WAIT_HUMAN_MS, Math.max(500, Number.isFinite(rawTimeout) ? rawTimeout : 120_000));
+    const body = {
+      target,
+      timeoutMs,
+      autoFront: !flags['no-auto-front'],
+      ...(flags.reason ? { reason: String(flags.reason) } : {}),
+      ...(flags['until-text'] ? { untilText: String(flags['until-text']) } : {}),
+    };
+    const res = await apiCall('POST', '/wait-human', body, { timeoutMs: timeoutMs + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => `RESUMED ${d.target} by=${d.resumedBy} elapsed=${d.elapsedMs}ms`,
+    });
+    return;
+  }
+
+  if (cmd === 'verify') {
+    const target = pos[0];
+    if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact verify <target> --checks-json|--checks-file|--stdin' } }, 400, asJson);
+    let checks;
+    try {
+      let raw;
+      if (flags.stdin) raw = await readStdinText();
+      else if (flags['checks-file']) raw = fs.readFileSync(String(flags['checks-file']), 'utf8');
+      else if (flags['checks-json']) raw = String(flags['checks-json']);
+      else return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Provide --checks-json, --checks-file, or --stdin' } }, 400, asJson);
+      const parsed = JSON.parse(raw);
+      checks = Array.isArray(parsed) ? parsed : parsed?.checks;
+    } catch (e) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Failed parsing verify checks JSON: ${e.message}` } }, 400, asJson);
+    }
+    const body = { target, checks };
+    if (flags['stable-samples']) body.stableSamples = Number.parseInt(String(flags['stable-samples']), 10);
+    if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
+    const res = await apiCall('POST', '/verify', body, { timeoutMs: (body.timeoutMs || 5000) + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => `SATISFIED ${d.target} stableSamples=${d.stableSamples} samples=${d.samples} elapsed=${d.elapsedMs}ms`,
+    });
     return;
   }
 
@@ -485,6 +725,7 @@ async function main() {
     const qs = new URLSearchParams();
     if (flags.ports) qs.set('ports', String(flags.ports));
     if (flags['no-ext']) qs.set('noExt', 'true');
+    if (flags.instance) qs.set('instance', String(flags.instance));
     if (flags.app) qs.set('app', String(flags.app));
     if (flags.pid) qs.set('pid', String(flags.pid));
     if (flags['on-screen']) qs.set('onScreenOnly', 'true');
@@ -503,7 +744,8 @@ async function main() {
         const extPages = Array.isArray(d.extPages) ? d.extPages : [];
         lines.push(`EXT_PAGES (${extPages.length}):`);
         for (const p of extPages) {
-          lines.push(`  ${p.target}${p.browser ? ` [${p.browser}]` : ''}  ${JSON.stringify(p.title)}  ${p.url}${p.attached ? ' [attached]' : ''}`);
+          const aliasPart = Array.isArray(p.aliases) && p.aliases.length > 0 ? ` (${p.aliases.join(',')})` : '';
+          lines.push(`  ${p.target}${aliasPart}${p.browser ? ` [${p.browser}]` : ''}  ${JSON.stringify(p.title)}  ${p.url}${p.attached ? ' [attached]' : ''}`);
         }
         lines.push(`CDP_PAGES (${d.pages.length}):`);
         for (const p of d.pages) {
@@ -547,10 +789,10 @@ async function main() {
     if (!target) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact shot <target> [outPath]' } }, 400, asJson);
     const outPath = pos[1]
       ? path.resolve(String(pos[1]))
-      : path.join(os.tmpdir(), `uact-shot-${Date.now()}.png`);
+      : path.resolve(os.tmpdir(), `uact-shot-${Date.now()}.png`);
     const isWin = target.startsWith('win:');
     const body = isWin
-      ? { target, maxElements: 1, screenshotPath: outPath }
+      ? { target, noSnap: true, maxElements: 1, screenshotPath: outPath, ...(flags.foreground ? { foreground: true } : {}) }
       : { target, noSnap: true, screenshotPath: outPath };
     if (flags.session) body.session = String(flags.session);
     if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
@@ -638,6 +880,8 @@ async function main() {
     if (flags.human) body.human = true;
     if (flags.foreground) body.foreground = true;
     if (flags.observe) body.observe = true;
+    if (flags.hud) body.hud = true;
+    if (flags['auto-front-on-block']) body.autoFrontOnBlock = true;
     if (flags['delay-ms']) body.delayMs = Number.parseInt(String(flags['delay-ms']), 10);
     if (flags.session) body.session = String(flags.session);
     if (flags.revision) body.uiTreeRevision = Number.parseInt(String(flags.revision), 10);
@@ -654,8 +898,11 @@ async function main() {
         const warns = Array.isArray(d.results)
           ? d.results.filter((r) => r?.warning).map((r) => `WARN(step ${r.index} ${r.op}): ${r.warning}`)
           : [];
-        const withWarns = warns.length > 0 ? `${head}\n${warns.join('\n')}` : head;
-        return d.observe ? `${withWarns}\n---\n${d.observe}` : withWarns;
+        const spawned = Array.isArray(d.spawnedTabs) && d.spawnedTabs.length > 0
+          ? [`SPAWNED_TABS (${d.spawnedTabs.length}): ${d.spawnedTabs.map((t) => `${t.target} ${t.url}`).join(' | ')}`]
+          : [];
+        const bodyOut = [head, ...warns, ...spawned].join('\n');
+        return d.observe ? `${bodyOut}\n---\n${d.observe}` : bodyOut;
       },
     });
     return;
@@ -675,6 +922,9 @@ async function main() {
         step = { op: 'click', elementToken: refOrToken };
       } else {
         step = flags.selector ? { op: 'click', selector: String(flags.selector) } : { op: 'click', ref: refOrToken };
+        if (flags['hold-ms'] !== undefined) {
+          step.holdMs = Number.parseInt(String(flags['hold-ms']), 10);
+        }
       }
     } else {
       const effectiveVal = flags.selector && val === undefined ? refOrToken : val;
@@ -695,6 +945,8 @@ async function main() {
       human: Boolean(flags.human),
       foreground: Boolean(flags.foreground),
       observe: Boolean(flags.observe),
+      ...(flags.hud ? { hud: true } : {}),
+      ...(flags['auto-front-on-block'] ? { autoFrontOnBlock: true } : {}),
     };
     const res = await apiCall('POST', '/act', body);
     if (!res.ok) return failAndExit(res.data, res.status, asJson);

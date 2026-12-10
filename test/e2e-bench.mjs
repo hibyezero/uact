@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const UACT = path.join(ROOT, 'uact.mjs');
 const BENCH_HTML = path.join(__dirname, 'bench6.html');
-const CHROME_EXE = process.env.UACT_CHROME_EXE || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const CHROME_EXE = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const TEST_PORT = 19471;
 const CDP_PORT = 9446;
 const TMP_ROOT = path.join(os.tmpdir(), 'uact-e2e');
@@ -72,7 +72,7 @@ try {
   runUact(['daemon', 'stop', '--json']);
   const rStart = runUact(['daemon', 'start', '--port', String(TEST_PORT), '--json']);
   assert.equal(rStart.rc, 0, `daemon start failed: ${rStart.out} ${rStart.err}`);
-  report.daemonStart = { ms: rStart.ms, pid: rStart.json.pid, desktop: rStart.json.desktop, integrity: rStart.json.integrityLevel };
+  report.daemonStart = { ms: rStart.ms, pid: rStart.json.pid, cua: rStart.json.cua, integrity: rStart.json.integrityLevel };
 
   // ========================================================
   // PART 1: Desktop (Notepad) — 0 focus steal, Chinese set_value, since diff, kill guard
@@ -87,9 +87,10 @@ try {
 
   const rSnap1 = runUact(['snap', winTarget, '--json']);
   assert.equal(rSnap1.rc, 0, `desktop snap1 failed: ${rSnap1.out}`);
-  const editMatch = /\[(w\d+:\d+)\]\s+Edit\b/.exec(rSnap1.json.text);
+  const snapId1 = rSnap1.json.snapshotId;
+  const editMatch = /\[(\d+)\]\s+Edit\s+"文本编辑器"/.exec(rSnap1.json.text);
   assert.ok(editMatch, `Could not find Edit element in Notepad snap:\n${rSnap1.json.text}`);
-  const editToken = editMatch[1];
+  const editToken = `${snapId1}:${editMatch[1]}`;
 
   const rSetVal = runUact(['fill', winTarget, editToken, 'UACT_桌面_中文测试_2026', '--json']);
   assert.equal(rSetVal.rc, 0, `desktop set_value failed: ${rSetVal.out}`);
@@ -104,7 +105,7 @@ try {
   // Security check: refusing kill of non-owned PID (current node process)
   const rKillBad = runUact(['kill', String(process.pid), '--json']);
   assert.equal(rKillBad.rc, 4, `Expected exit 4 for non-owned PID kill, got ${rKillBad.rc}: ${rKillBad.out}`);
-  assert.equal(rKillBad.json.error.code, 'kill_forbidden');
+  assert.equal(rKillBad.json.error.code, 'pid_not_owned');
 
   // Kill owned Notepad cleanly
   const rKillOk = runUact(['kill', String(launchedNotepadPid), '--json']);
