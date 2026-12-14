@@ -218,17 +218,19 @@ test('HTTP gateway security: real fetch auth, Origin/Sec-Fetch-Site/Host 403, 41
     assert.equal(bodyOk.ok, true);
     assert.equal(bodyOk.integrityLevel, 'Medium');
 
-    // 3. Origin header -> 403
-    const rOrigin = await fetch(`http://127.0.0.1:${port}/health`, {
-      headers: { Authorization: `Bearer ${token}`, Origin: 'https://evil.example' },
-    });
-    assert.equal(rOrigin.status, 403);
+    // 3. Origin header -> TCP socket destroyed immediately (anti no-cors loopback port-probe)
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${port}/health`, {
+        headers: { Authorization: `Bearer ${token}`, Origin: 'https://evil.example' },
+      }),
+    );
 
-    // 4. Sec-Fetch-Site header -> 403
-    const rSfs = await fetch(`http://127.0.0.1:${port}/health`, {
-      headers: { Authorization: `Bearer ${token}`, 'Sec-Fetch-Site': 'same-site' },
-    });
-    assert.equal(rSfs.status, 403);
+    // 4. Sec-Fetch-Site header -> TCP socket destroyed immediately
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${port}/health`, {
+        headers: { Authorization: `Bearer ${token}`, 'Sec-Fetch-Site': 'same-site' },
+      }),
+    );
 
     // 5. Evil Host header (DNS rebinding) via raw http.request -> 403
     const evilHostStatus = await new Promise((resolve, reject) => {

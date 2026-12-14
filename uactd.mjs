@@ -299,12 +299,11 @@ export function createGatewayServer({
       });
     }
 
-    // 1. Block ALL browser-originated HTTP requests (CSRF / PNA); keep Node fetch's sec-fetch-mode untouched
+    // 1. Drop ALL browser-originated HTTP requests at TCP level (anti CSRF / PNA / loopback port-probe);
+    //    returning HTTP 403 lets web pages detect the gateway via fetch(..., {mode:'no-cors'}) resolving.
     if (req.headers['origin'] !== undefined || req.headers['sec-fetch-site'] !== undefined) {
-      return sendJson(res, 403, {
-        ok: false,
-        error: { code: 'forbidden', retry: 'safe', message: 'Browser cross-origin / Origin / Sec-Fetch-Site requests are forbidden' },
-      });
+      req.socket.destroy();
+      return;
     }
 
     // 2. Strict Host check (anti DNS-rebinding)
