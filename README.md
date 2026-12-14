@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/hibyezero/uact/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/version-2.6.0-0ea5e9.svg" alt="v2.6.0" />
   <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node >= 20" />
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/external%20binaries-0-brightgreen.svg" alt="Zero External Binaries" />
@@ -23,33 +24,54 @@
 
 ---
 
-**uact** lets AI coding agents (Claude Code, Cursor, Codex, Antigravity, OpenClaw, etc.) drive both your **real Chrome / Edge tabs** (without launching a separate browser or exposing `--remote-debugging-port`) and **native Windows desktop windows** (via a built-in, self-developed Windows UI Automation engine) — **100% self-developed with zero third-party npm dependencies and zero external binaries**, featuring semantic accessibility diffs, human-paced batch filling, and strict security boundaries.
+**uact** lets AI coding agents (Claude Code, Cursor, Codex, Antigravity, OpenClaw, etc.) drive both your **real Chrome / Edge tabs** (without launching a separate browser or exposing `--remote-debugging-port`) and **native Windows desktop windows** (via a built-in, self-developed Windows UI Automation engine) — **100% self-developed with zero third-party npm dependencies and zero external binaries**, featuring stealth real-browser biometrics, isolated-world cursor HUD, lock-free human handoff (`wait-human`), semantic AX diffs, `--from-env` secret redaction, and offscreen deterministic HTML-to-MP4 rendering (`render-video`).
 
 ---
 
-## Why a Zero-Port Extension Bridge?
+## Why a Zero-Port Extension Bridge Beats Patched Headless Browsers for Real Accounts
 
-Traditional browser automation (Playwright / Puppeteer / raw CDP) forces an awkward trade-off for local AI agents:
-- Launching a fresh browser profile loses all existing logins and extensions.
+Traditional browser automation (Playwright / Puppeteer / patched Chromium forks) forces awkward trade-offs for local AI agents:
+- Launching a patched headless Chromium/Firefox loses all existing logins and forces fake fingerprint spoofing — which often **triggers** device-anomaly flags on logged-in accounts.
 - Starting your daily browser with `--remote-debugging-port=9222` exposes **every single tab** on localhost to any local process.
 
-**uact takes a different path:**
+**uact takes a cleaner path:**
 1. A tiny MV3 extension (`ext/`) connects outbound to a local daemon (`uactd`) over loopback WebSocket with **mutual HMAC-SHA256 authentication**.
-2. The extension is **hard-scoped to a single `"UACT"` TabGroup**. Your banking, email, and other daily tabs are completely invisible to the agent.
-3. All DOM snapshots run through Chrome's Accessibility Tree with `InlineTextBox` stripping, `--forms` / `--frame` filtering, and `--since latest` semantic diffs — keeping context windows lean.
+2. Because it runs inside your **real daily Chrome/Edge**, TLS/JA3, WebGL, Canvas, fonts, cookies, and `navigator.webdriver === false` are 100% authentic — while `Runtime.enable` is hard-blocked at both gateway and extension layers and `eval` runs inside an isolated world.
+3. The extension is **hard-scoped to a single `"UACT"` TabGroup**. Your banking, email, and other daily tabs remain completely invisible to the agent.
+4. All DOM snapshots run through Chrome's Accessibility Tree with `InlineTextBox` stripping, `--forms` / `--frame` filtering, automatic `[REDACTED]` password masking, and `--since latest` semantic diffs — cutting token usage by **80%+**.
 
 ---
 
-## Benchmark Highlights
+## Benchmark & Anti-Detection Highlights
 
-Measured on real-world browser workflows:
+### 1. Real Anti-Detection & Behavioral Biometrics (v2.6, live Chrome)
 
-| Metric | uact v2 (`--forms` + batch `act --human`) | Traditional Step-by-Step Browser Agent |
+| Benchmark | Result | Evidence |
+|---|---|---|
+| **[rebrowser-bot-detector](https://bot-detector.rebrowser.net/)** (attached + reloaded + `snap` + isolated `eval`) | **16 / 16 🟢 Pass · 0 Red Flags** | `runtimeEnableLeak`, `navigatorWebdriver`, `headless`, `platformMismatch`, `workerConsistency`, `nativeTampering`, `cdpBindingGlobals` all green; `mainWorldExecution` & `sourceUrlLeak` zero-triggered |
+| **[bot.sannysoft.com](https://bot.sannysoft.com/)** | **31 / 31 🟢 Pass · 0 Fail** | `WebDriver`, `WebDriver Advanced`, `CHR_DEBUG_TOOLS`, `HEADCHR_*`, `Canvas1–5` consistent |
+| **[`test/stealth-bench.html`](./test/stealth-bench.html)** (`--human --activate`) | **All Biometrics Green** | Key dwell **43.8–80.9ms** (avg **61.1ms**, `0` keys <5ms incl. `Ctrl+A`/`Backspace`); safe inner-box click spread (**3/3** unique points); **18+ pt** cubic Bezier 60Hz paths (arc **42px**); `drag` **17 pts** w/ `buttons=1`; `isTrusted=true` 100%; password `snap` forced to `[REDACTED]` |
+
+### 2. Real-World Workflow Speed & Token Efficiency
+
+| Metric | uact v2.6 (`--forms` + batch `act --human`) | Traditional Step-by-Step Browser Agent |
 |---|---|---|
 | **27-field PlatoForms complex form** (iframe + radios + checkboxes + file upload + date/phone pickers) | **27–29s** pure human fill (**37s** end-to-end incl. upload, submit & 5 screenshots) | ~3–4 minutes (skipped upload) |
 | **Token consumption per workflow** | **80%+ reduction** (`--forms`, `--frame`, `--since latest`, `--observe`) | Full DOM / screenshot every turn |
 | **Browser startup & login friction** | **Zero** — reuses your live Chrome/Edge session | Relaunch profile or open global debug port |
 | **Third-party runtime dependencies & external binaries** | **0** (100% self-developed Node.js >= 20 + MV3 JS + native Windows .NET UIA/Win32) | Hundreds of MB (browser binaries + external drivers + deps) |
+
+---
+
+## What's New in v2.5 – v2.6
+
+- **Human Biometrics Hardening (v2.6)**: Realistic bell-shaped key press dwell (`32–81ms`) & flight gaps (including clear-field `Ctrl+A`/`Backspace`), safe inner-box click scatter (30%–70% center clamp with automatic center `hit-test` fallback), distance-adaptive single-arc cubic Bezier trajectories (7–18 pts), and automatic **1Hz background-tab throttling detection** (`throttled: true` warning) with opt-in `--activate` for full 60Hz active paths.
+- **Generic Human `drag` Primitive (v2.6)**: `{"op":"drag","ref":"...","toRef":"..."}` (or `{dx, dy}` / `{x1, y1, x2, y2}`) with `buttons: 1` Bezier drag events and guaranteed `mouseReleased` cleanup for sliders, sortable lists, and crop handles.
+- **Zero-Exposure Secret Injection & AX Password Redaction (v2.6)**: `uact fill <target> <ref> --from-env MY_SECRET` (and `{"op":"fill","ref":"...","fromEnv":"MY_SECRET"}` in `act`) reads local environment variables without exposing secrets to LLM prompts, shell args, or output (`redacted: true`); `snap` automatically masks password / bullet-masked inputs to `[value="[REDACTED]" ... protected]`.
+- **Passive Challenge Hints (v2.6)**: Read-only `challenge_hint=<vendor>` in `snap` headers (Cloudflare Turnstile, GeeTest, Tencent Captcha, DataDome, reCAPTCHA, hCaptcha) so agents hand off immediately to `wait-human` instead of burning tokens retrying. *(uact never auto-solves CAPTCHAs.)*
+- **Isolated-World HUD Cursor & Lock-Free Human Handoff (v2.5)**: `--hud` draws a non-intrusive Closed Shadow DOM cursor + takeover pill (`pointer-events: none`); `wait-human`, `takeover`, `resume`, `ownership`, and `--auto-front-on-block` hand control cleanly to the user without deadlocking the daemon mutex.
+- **Multi-Predicate `verify` & Browser `alias` (v2.5)**: Steady-state assertions (`url_contains`, `text_contains`, `text_absent`, `selector_exists`, `selector_absent`) with navigation tolerance; named browser aliases (`uact alias set main <instId>`).
+- **Zero-Playwright Offscreen Video Renderer (`render-video`, v2.5)**: Deterministic frame-by-frame HTML/Canvas animation to H.264 BT.709 MP4 via headless Chrome/Edge + native CDP + `ffmpeg` pipe.
 
 ---
 
@@ -113,12 +135,19 @@ node uact.mjs targets
 # Inspect only form controls (huge token saver)
 node uact.mjs snap ext:<instId>:<tabId> --forms --max 120
 
-# Execute a human-paced batch and observe only newly revealed fields
-node uact.mjs act ext:<instId>:<tabId> --human --observe --steps '[
+# Execute a human-paced batch (pass --activate on anti-bot sites for full 60Hz mouse curves)
+node uact.mjs act ext:<instId>:<tabId> --human --activate --observe --steps '[
   {"op":"fill","ref":"b..._1:12","value":"Ada Lovelace"},
+  {"op":"fill","ref":"b..._1:15","fromEnv":"SITE_PASSWORD"},
   {"op":"click","ref":"b..._1:24"},
   {"op":"wait_text","text":"Submitted|Thank you","failText":"Field is Required|Invalid","timeoutMs":10000}
 ]'
+
+# Hand off cleanly to the user if a login/2FA/CAPTCHA challenge appears
+node uact.mjs wait-human ext:<instId>:<tabId> --reason "Complete verification" --until-text "Dashboard"
+
+# Deterministic offscreen HTML-to-MP4 rendering (zero Playwright)
+node uact.mjs render-video ./animation.html --out ./out.mp4 --fps 24 --json
 
 # (Windows) Native UIA desktop control — zero external binaries, background-first via UIA patterns
 node uact.mjs launch notepad
@@ -151,6 +180,7 @@ uact is designed around **defense in depth**:
 | **Mutual Auth** | CLI uses per-boot 256-bit Bearer token (`.runtime/gateway.json`). Extension uses challenge-response **mutual HMAC-SHA256** over RFC 6455 WebSocket pinned to `chrome-extension://<PINNED_EXT_ID>`. |
 | **TabGroup Boundary** | Extension only lists, attaches, and controls tabs inside the `"UACT"` TabGroup. Detaches immediately if a tab leaves the group or navigates to a blocked host. |
 | **CDP Allowlist & Isolated World** | Strict allowlist of CDP methods (`Runtime.enable`, `Network.*`, `Storage.*`, `Browser.*` blocked). `uact eval` on `ext:` runs in an **isolated world** by default. |
+| **Secret Hygiene** | `fill --from-env` / `fromEnv` injects passwords locally without echoing values (`redacted: true`); `snap` redacts password/bullet-masked inputs to `[REDACTED]`. |
 | **File & Domain Guards** | Upload & screenshot paths are canonicalized (`fs.realpathSync`) and restricted to allowed roots (`UACT_UPLOAD_ROOTS`, OS tmpdir, CWD, `~/.uact`). Blocked hosts (`UACT_FORBIDDEN_URL_HOSTS`) and blocked CDP ports (`UACT_FORBIDDEN_CDP_PORTS`) are enforced across layers. |
 
 ---
@@ -176,12 +206,14 @@ uact is designed around **defense in depth**:
 ```bash
 npm test
 # or
-node --test test/unit.test.mjs
+node --test test/unit.test.mjs test/v25.test.mjs
 ```
 
-All 22 unit tests run offline in ~1.5s with zero external dependencies (covering RFC 6455 framing, mutual HMAC handshake, multi-frame AX diffing, native desktop UIA snapshot diffing, `--forms`/`--frame`/`--tail`, upload/screenshot path guards, extension VM security checks, and CLI argument validation).
+All **36 offline unit tests** run in ~2.6s with zero external dependencies (covering RFC 6455 framing, mutual HMAC handshake, multi-frame AX diffing, password redaction, human biometrics & `drag` validation, passive challenge detection, lock-free ownership / `wait-human`, HUD isolation, `verify` tri-state assertions, `render-video` guards, native UIA snapshot diffing, and CLI argument validation).
 
-An optional 6-challenge local browser benchmark is included at [`test/bench6.html`](./test/bench6.html) and [`test/e2e-bench.mjs`](./test/e2e-bench.mjs).
+Optional local live-browser benchmarks included:
+- [`test/bench6.html`](./test/bench6.html) + [`test/e2e-bench.mjs`](./test/e2e-bench.mjs) — 6-challenge web automation benchmark.
+- [`test/stealth-bench.html`](./test/stealth-bench.html) — behavioral biometrics (`mousemove`/`keydown`/`keyup`/`wheel`/`drag`), `Runtime.enable` getter trap, and password redaction bench.
 
 ---
 

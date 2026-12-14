@@ -1,13 +1,13 @@
 ---
 name: uact-browser-desktop
-description: "100% self-developed, zero-dependency, zero-external-binary Chrome/Edge extension bridge + native Windows UIA desktop CLI (uact v2) for AI agents. Handles rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, semantic AX diffs, human-paced batch form filling, and native desktop windows."
+description: "100% self-developed, zero-dependency, zero-external-binary Chrome/Edge extension bridge + native Windows UIA desktop CLI (uact v2.6) for AI agents. Handles stealth real-browser biometrics, isolated-world HUD cursor, lock-free human handoff (wait-human), rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, secret --from-env injection, drag gestures, passive challenge hints, semantic AX diffs, native desktop windows, and offscreen HTML-to-MP4 rendering."
 ---
 
-# uact v2 Agent Playbook (Browser + Native Windows Desktop Control)
+# uact v2.6 Agent Playbook (Browser + Native Windows Desktop Control)
 
 **TL;DR**: `uact` is a 100% self-developed, zero-dependency, zero-external-binary Node.js (>=20) CLI (`uact ...` if linked via `npm link`, or `node <path-to-uact>/uact.mjs ...`) backed by a local daemon (`uactd`) that unifies:
-- **Zero-port Chrome/Edge extension bridge (`ext:<instanceId>:<tabId>`)** — works inside your live browser profile without `--remote-debugging-port`, strictly scoped to tabs inside the `"UACT"` TabGroup.
-- **Built-in native Windows UIA desktop engine (`win:<pid>:<hwnd>`)** — powered directly by Windows .NET `UIAutomationClient` + Win32 APIs (no external driver binaries; automatically skipped on macOS/Linux) and optional raw CDP (`cdp:<port>:<targetId>`).
+- **Zero-port Chrome/Edge extension bridge (`ext:<instanceId>:<tabId>`)** — works inside your live browser profile without `--remote-debugging-port`, strictly scoped to tabs inside the `"UACT"` TabGroup, with isolated-world HUD cursor, lock-free human handoff (`wait-human`), realistic human biometrics (`--human --activate`), `--from-env` secret injection, and `verify` steady-state assertions.
+- **Built-in native Windows UIA desktop engine (`win:<pid>:<hwnd>`)** — powered directly by Windows .NET `UIAutomationClient` + Win32 APIs (no external driver binaries; automatically skipped on macOS/Linux), plus offscreen deterministic HTML-to-MP4 rendering (`render-video`).
 
 ---
 
@@ -41,19 +41,23 @@ node <path-to-uact>/uact.mjs targets
 ## 3. Browser Golden Workflow (`ext:` Targets)
 
 ```bash
-# 1) (Optional) Open a managed background tab inside the "UACT" TabGroup
-node <path-to-uact>/uact.mjs open-tab https://example.com --json
+# 1) (Optional) Open a managed tab inside the "UACT" TabGroup (add --active for 60Hz active compositor, --hud for isolated cursor overlay; manage browser aliases via `uact alias`)
+node <path-to-uact>/uact.mjs open-tab https://example.com --hud --json
+node <path-to-uact>/uact.mjs alias list
 
-# 2) Capture a compact semantic AX snapshot (strips InlineTextBox noise; pierces contenteditable, Closed Shadow DOM, and OOPIF iframes)
+# 2) Capture a compact semantic AX snapshot (strips InlineTextBox noise; redacts password values to [REDACTED]; emits passive challenge_hint=<vendor> on anti-bot walls)
 # Token-saving rule: use --forms for forms (cuts 80%+ tokens); use --frame iframe|main|<idx>|<substr> for multi-frame pages; use --since latest for incremental diffs
 node <path-to-uact>/uact.mjs snap <extTarget> --forms --frame iframe --max 120
 node <path-to-uact>/uact.mjs snap <extTarget> --query "textbox|button|Submit" --max 80
 node <path-to-uact>/uact.mjs snap <extTarget> --tail --max 60
 node <path-to-uact>/uact.mjs snap <extTarget> --since latest
 
-# 3) Human-paced filling, clicking, and key input (prefer batching via act --steps-file for multi-field forms!)
+# 3) Human-paced filling, clicking, dragging, and key input (prefer batching via act --steps-file for multi-field forms!)
+# - Pass --activate on anti-bot sites with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier paths
+# - Use --from-env <ENV_VAR> (or "fromEnv" in act steps) for passwords/tokens so secrets never enter prompts or tool output
 node <path-to-uact>/uact.mjs fill <extTarget> <ref> "Hello world" --human
-node <path-to-uact>/uact.mjs click <extTarget> <ref> --human
+node <path-to-uact>/uact.mjs fill <extTarget> <ref> --from-env SITE_PASSWORD --human
+node <path-to-uact>/uact.mjs click <extTarget> <ref> --human --activate
 node <path-to-uact>/uact.mjs key <extTarget> Enter --human
 node <path-to-uact>/uact.mjs hotkey <extTarget> Control+a
 
@@ -64,10 +68,14 @@ node <path-to-uact>/uact.mjs shot <extTarget> ./shot.png
 node <path-to-uact>/uact.mjs upload <extTarget> --trigger-ref <btnRef> --files /abs/path/to/file.png --human
 node <path-to-uact>/uact.mjs upload <extTarget> --ref <fileInputRef> --files /abs/path/to/file.png --human
 
-# 6) Read-only DOM verification (defaults to isolated world on ext:, zero Runtime.enable)
+# 6) Read-only DOM verification & steady-state assertions (defaults to isolated world on ext:, zero Runtime.enable)
 node <path-to-uact>/uact.mjs eval <extTarget> --expr "document.title" --json
+node <path-to-uact>/uact.mjs verify <extTarget> --checks-json '[{"type":"text_contains","value":"Done"}]' --stable-samples 2 --json
 
-# 7) Clean up
+# 7) Lock-free human handoff (when login/2FA/CAPTCHA or snap challenge_hint appears)
+node <path-to-uact>/uact.mjs wait-human <extTarget> --reason "Complete verification" --until-text "Dashboard" --json
+
+# 8) Clean up
 # - Temporary tab created by open-tab:
 node <path-to-uact>/uact.mjs close-tab <extTarget>
 # - User's existing tab (keeps tab open, dismisses Chrome debugger banner):
@@ -100,7 +108,10 @@ Run `node <path-to-uact>/uact.mjs <cmd> --help` for full per-command help. On Wi
 | Navigate / Reload | `[{"op":"navigate","url":"https://..."}]` / `[{"op":"reload"}]` | Pauses cleanly with `pendingDialog` if `beforeunload` fires |
 | Key / Hotkey | `[{"op":"key","key":"Enter"}]` / `[{"op":"hotkey","keys":["Control","a"]}]` | Browser keyboard events |
 | Wait for text / disappearance | `[{"op":"wait_text","text":"Submitted\|Thank you","failText":"Required\|Invalid","timeoutMs":10000}]` / `[{"op":"wait_gone","text":"Uploading","timeoutMs":10000}]` | Pierces same-origin and OOPIF iframes; aborts in ~200ms on `failText` |
-| Coordinate click (icons/canvas) | `[{"op":"click","x":640,"y":360}]` | Supports `--human` Bezier pointer trajectory |
+| Coordinate click (icons/canvas) | `[{"op":"click","x":640,"y":360}]` | Supports `--human` cubic Bezier trajectory |
+| Human drag (sliders/sort/crop) | `[{"op":"drag","ref":"<ref>","dx":180,"dy":0}]` | Also supports `toRef`/`toSelector`/`{x1,y1,x2,y2}`; guarantees `mouseReleased` |
+| Secret fill (zero LLM exposure) | `[{"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"}]` | Reads local env var; never echoes secret (`redacted:true`) |
+| Steady-state verify | `[{"op":"verify","checks":[{"type":"url_contains","value":"/done"}],"stableSamples":2}]` | Navigation-tolerant tri-state assertion |
 | Scroll / Sleep | `[{"op":"scroll","deltaY":500}]` / `[{"op":"wait","ms":1000}]` | Single `wait` step max 10000ms |
 | Desktop `win:` key input | `[{"op":"press_key","key":"Enter"}]` | Background delivery by default; pass `--foreground` if a native dialog requires focus |
 
@@ -122,4 +133,14 @@ node <path-to-uact>/uact.mjs snap win:<pid>:<hwnd> --since latest
 
 # Terminate only PIDs launched by uact
 node <path-to-uact>/uact.mjs kill <pid>
+```
+
+---
+
+## 6. Offscreen Deterministic Video Rendering (`render-video`)
+
+No daemon required, no desktop browser touched, zero Playwright dependency:
+
+```bash
+node <path-to-uact>/uact.mjs render-video ./animation.html --out ./out.mp4 --fps 24 --json
 ```

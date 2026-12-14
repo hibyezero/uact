@@ -21,11 +21,15 @@ import {
 import { KeyedMutex } from '../lib/mutex.mjs';
 import { TargetAxStore } from '../lib/ax-diff.mjs';
 import {
+  detectChallengeHint,
   estimateHumanBatchBudgetMs,
   generateHumanPath,
   isSafeHumanKeyChar,
   preValidateBrowserSteps,
   resolveKeyDef,
+  sampleHumanKeyDwellMs,
+  sampleHumanKeyGapMs,
+  sampleSafeClickOffset,
   validateWebSocketUrlForPort,
 } from '../lib/cdp-bridge.mjs';
 import { ExtHub, computeHmacHex } from '../lib/ext-hub.mjs';
@@ -1416,4 +1420,113 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   const forbJson = JSON.parse(forbRes.stdout);
   assert.equal(forbJson.ok, false);
   assert.equal(forbJson.error.code, 'url_forbidden');
+});
+
+test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag, challenge hints, protected AX redaction & fill --from-env', () => {
+  for (let i = 0; i < 60; i++) {
+    const dwell = sampleHumanKeyDwellMs();
+    const gap = sampleHumanKeyGapMs();
+    assert.ok(dwell >= 32 && dwell <= 81, `dwell out of range: ${dwell}`);
+    assert.ok(gap >= 20 && gap <= 83, `gap out of range: ${gap}`);
+  }
+
+  assert.deepEqual(sampleSafeClickOffset(6, 6), { dx: 0, dy: 0 });
+  const seenOffsets = new Set();
+  for (let i = 0; i < 80; i++) {
+    const off = sampleSafeClickOffset(220, 56);
+    assert.ok(Math.abs(off.dx) <= 14 && Math.abs(off.dy) <= 10, `offset out of clamp: ${JSON.stringify(off)}`);
+    seenOffsets.add(`${off.dx},${off.dy}`);
+  }
+  assert.ok(seenOffsets.size > 5, `Expected non-degenerate click spread, got ${seenOffsets.size} unique coords`);
+
+  const shortPts = generateHumanPath(100, 100, 120, 110, { vw: 1280, vh: 800 });
+  const longPts = generateHumanPath(50, 100, 950, 500, { vw: 1280, vh: 800 });
+  assert.ok(shortPts.length >= 7 && shortPts.length <= 14);
+  assert.ok(longPts.length > shortPts.length && longPts.length <= 18);
+  assert.equal(longPts[longPts.length - 1].x, 950);
+  assert.equal(longPts[longPts.length - 1].y, 500);
+
+  const store = new TargetAxStore();
+  const snap = store.buildSnapshot([
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Login' }, backendDOMNodeId: 1, childIds: ['2', '3', '4'] },
+    {
+      nodeId: '2',
+      role: { value: 'textbox' },
+      name: { value: 'Password' },
+      value: { value: 'SuperSecret123!' },
+      backendDOMNodeId: 2,
+      properties: [
+        { name: 'editable', value: { value: 'plaintext' } },
+        { name: 'protected', value: { value: true } },
+      ],
+      childIds: ['20'],
+    },
+    { nodeId: '20', role: { value: 'StaticText' }, name: { value: 'SuperSecret123!' }, backendDOMNodeId: 20, childIds: [] },
+    {
+      nodeId: '3',
+      role: { value: 'textbox' },
+      name: { value: 'Username' },
+      value: { value: 'alice' },
+      backendDOMNodeId: 3,
+      properties: [{ name: 'editable', value: { value: 'plaintext' } }],
+      childIds: [],
+    },
+    {
+      nodeId: '4',
+      role: { value: 'textbox' },
+      name: { value: 'ChromeBulletPwd' },
+      value: { value: '••••••••••••' },
+      backendDOMNodeId: 4,
+      properties: [{ name: 'editable', value: { value: 'plaintext' } }],
+      childIds: [],
+    },
+  ]);
+  assert.match(snap.text, /textbox "Password" \[value="\[REDACTED\]".*protected\]/);
+  assert.match(snap.text, /textbox "ChromeBulletPwd" \[value="\[REDACTED\]".*protected\]/);
+  assert.doesNotMatch(snap.text, /SuperSecret123!|••••/);
+  assert.match(snap.text, /textbox "Username" \[value="alice"/);
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const uactScript = path.join(testDir, '..', 'uact.mjs');
+
+  const fillHelp = cp.spawnSync(process.execPath, [uactScript, 'fill', '--help'], { encoding: 'utf8' });
+  assert.equal(fillHelp.status, 0);
+  assert.match(fillHelp.stdout, /--from-env/);
+  assert.match(fillHelp.stdout, /--activate/);
+
+  const actHelp = cp.spawnSync(process.execPath, [uactScript, 'act', '--help'], { encoding: 'utf8' });
+  assert.equal(actHelp.status, 0);
+  assert.match(actHelp.stdout, /--activate/);
+  assert.match(actHelp.stdout, /fromEnv/);
+  assert.match(actHelp.stdout, /"op":"drag"/);
+
+  const missingEnv = cp.spawnSync(
+    process.execPath,
+    [uactScript, 'fill', 'ext:abc:1', 'b1_1:1', '--from-env', 'UACT_DEFINITELY_UNSET_SECRET_999', '--json'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(missingEnv.status, 2);
+  assert.match(missingEnv.stdout, /not set or empty/);
+
+  const conflictVal = cp.spawnSync(
+    process.execPath,
+    [uactScript, 'fill', 'ext:abc:1', 'b1_1:1', 'plain', '--from-env', 'PATH', '--json'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(conflictVal.status, 2);
+  assert.match(conflictVal.stdout, /cannot combine positional/);
+
+  assert.doesNotThrow(() => preValidateBrowserSteps([
+    { op: 'drag', ref: 'b1_1:1', toRef: 'b1_1:2' },
+    { op: 'drag', ref: 'b1_1:1', dx: 180, dy: 0 },
+    { op: 'drag', x1: 50, y1: 100, x2: 260, y2: 100, steps: 12 },
+  ]));
+  assert.throws(() => preValidateBrowserSteps([{ op: 'drag', ref: 'b1_1:1' }]), /requires target/);
+  assert.throws(() => preValidateBrowserSteps([{ op: 'drag', x1: -5, y1: 10, x2: 50, y2: 10 }]), /must be >= 0/);
+
+  assert.equal(detectChallengeHint({ url: 'https://example.com/login', title: 'Sign in - SMS Verification', frameUrls: [] }), null);
+  assert.equal(detectChallengeHint({ url: 'https://example.com', title: 'Just a moment...', frameUrls: [] })?.vendor, 'cloudflare_turnstile');
+  assert.equal(detectChallengeHint({ url: 'https://site.com', title: 'Home', frameUrls: ['https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b'] })?.vendor, 'cloudflare_turnstile');
+  assert.equal(detectChallengeHint({ url: 'https://site.com', title: 'Home', frameUrls: ['https://t.captcha.qq.com/cap_union_new_show'] })?.vendor, 'tencent_captcha');
+  assert.equal(detectChallengeHint({ url: 'https://site.com', title: 'Home', frameUrls: ['https://geo.captcha-delivery.com/captcha/'] })?.vendor, 'datadome');
 });

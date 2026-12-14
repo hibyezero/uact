@@ -1,7 +1,7 @@
 {
   "name": "uact",
-  "version": "2.5.0",
-  "description": "Zero-port Chrome/Edge extension + Windows desktop unified CLI for AI agents. Human-like batch fill, semantic AX diff & token-saving workflows — by ShipFirst.",
+  "version": "2.6.0",
+  "description": "Zero-port Chrome/Edge extension + native Windows UIA CLI for AI agents. Stealth real-browser control, human biometrics, lock-free human handoff, semantic AX diff & offscreen HTML-to-MP4 rendering — by ShipFirst.",
   "type": "module",
   "license": "MIT",
   "author": "ShipFirst (跑通再说)",
@@ -35,6 +35,8 @@
     "accessibility-tree",
     "cli",
     "zero-dependency",
+    "anti-detect",
+    "stealth-browser",
     "shipfirst"
   ]
 }

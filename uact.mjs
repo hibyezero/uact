@@ -106,6 +106,7 @@ const BOOLEAN_FLAGS = new Set([
   'forms',
   'no-snap',
   'active',
+  'activate',
   'hud',
   'force',
   'auto-front-on-block',
@@ -129,9 +130,9 @@ const ALLOWED_FLAGS_BY_CMD = {
   verify: new Set(['checks-json', 'checks-file', 'stdin', 'stable-samples', 'timeout', 'json']),
   snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
   shot: new Set(['foreground', 'session', 'timeout', 'json']),
-  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
-  click: new Set(['selector', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
-  fill: new Set(['selector', 'human', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
+  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
+  click: new Set(['selector', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
+  fill: new Set(['selector', 'from-env', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
   key: new Set(['human', 'foreground', 'observe', 'json']),
   press: new Set(['human', 'foreground', 'observe', 'json']),
   hotkey: new Set(['human', 'foreground', 'observe', 'json']),
@@ -369,8 +370,20 @@ async function handleDaemon(sub, flags) {
   failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown daemon subcommand: ${sub}` } }, 400, asJson);
 }
 
+function resolveCliEnvSecret(varName) {
+  const name = String(varName || '').trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    return { ok: false, message: `Invalid --from-env variable name: ${JSON.stringify(name)} (expected [A-Za-z_][A-Za-z0-9_]*)` };
+  }
+  const val = process.env[name];
+  if (typeof val !== 'string' || val.length === 0) {
+    return { ok: false, message: `Environment variable "${name}" is not set or empty` };
+  }
+  return { ok: true, value: val };
+}
+
 function usage() {
-  return `uact v2.5 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
+  return `uact v2.6 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
 Usage (recommended: node uact.mjs ...):
   uact health [--json]
   uact alias set <name> <instanceId> | list | rm <name> [--json]
@@ -388,18 +401,19 @@ Usage (recommended: node uact.mjs ...):
   uact shot <target> [outPath] [--json]
   uact key|press <target> <key> [--human] [--observe] [--json]
   uact hotkey <target> <Control+a|...> [--human] [--observe] [--json]
-  uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--delay-ms <n>] [--json]
+  uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--activate] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--delay-ms <n>] [--json]
   uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
   uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
-  uact click <target> <refOrToken> [--selector <css>] [--hold-ms <n>] [--human] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--json]
-  uact fill <target> <refOrToken> <value> [--selector <css>] [--human] [--observe] [--hud] [--auto-front-on-block] [--json]
+  uact click <target> <refOrToken> [--selector <css>] [--hold-ms <n>] [--human] [--activate] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--json]
+  uact fill <target> <refOrToken> (<value> | --from-env <ENV_VAR>) [--selector <css>] [--human] [--activate] [--observe] [--hud] [--auto-front-on-block] [--json]
   uact launch <app> [--minimized] [--json]
   uact kill <pid> [--json]
   uact render-video <htmlPathOrUrl> --out <out.mp4> [--width 1920] [--height 1080] [--fps 24] [--duration <sec>] [--frames <n>] [--crf 17] [--preset medium] [--ffmpeg <path>] [--browser <chrome|edge|path>] [--json]
   uact daemon start|stop|status|restart [--port ${DEFAULT_PORT}] [--browser-only] [--json]
 
 Browser --steps ops (for "uact act <ext|cdp> --steps '<json>'"):
-  {"op":"click","ref":"...","holdMs":0} | {"op":"fill","ref":"...","value":"..."} | {"op":"type","text":"..."}
+  {"op":"click","ref":"...","holdMs":0} | {"op":"drag","ref":"...","toRef":"..."} (or {"dx":120,"dy":0} / {"x1":...,"y1":...,"x2":...,"y2":...})
+  {"op":"fill","ref":"...","value":"..."} (or "fromEnv":"MY_SECRET") | {"op":"type","text":"..."}
   {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText")
   {"op":"navigate","url":"https://..."} | {"op":"reload"} | {"op":"wait","ms":1000}
   {"op":"wait_text","text":"已成功提交|Thank you","timeoutMs":10000} | {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
@@ -410,11 +424,12 @@ Run "uact <command> --help" for per-command details.
 }
 
 const SUBCMD_HELP = {
-  act: `Usage: uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--foreground] [--observe] [--delay-ms <n>] [--timeout <n>] [--json]
+  act: `Usage: uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--activate] [--foreground] [--observe] [--delay-ms <n>] [--timeout <n>] [--json]
 
 Browser (ext:/cdp:) step ops:
   click:     {"op":"click","ref":"<ref>"} | {"op":"click","selector":"<css>"} | {"op":"click","x":120,"y":80}
-  fill:      {"op":"fill","ref":"<ref>","value":"..."} (works on input, textarea, select, and contenteditable)
+  drag:      {"op":"drag","ref":"<ref>","toRef":"<ref>"} | {"op":"drag","ref":"<ref>","dx":180,"dy":0} | {"op":"drag","x1":100,"y1":200,"x2":320,"y2":200}
+  fill:      {"op":"fill","ref":"<ref>","value":"..."} | {"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"} (secret injected locally without echoing value)
   type:      {"op":"type","text":"..."}
   dialog:    {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText":"...")
   navigate:  {"op":"navigate","url":"https://...","waitUntil":"load"|"domcontentloaded"}
@@ -428,7 +443,11 @@ Browser (ext:/cdp:) step ops:
 
 Desktop (win:) step ops:
   click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill
+Tip: Pass --activate on anti-bot pages with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier mouse paths.
 Tip: In PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
+`,
+  fill: `Usage: uact fill <target> <refOrToken> (<value> | --from-env <ENV_VAR>) [--selector <css>] [--human] [--activate] [--observe] [--hud] [--auto-front-on-block] [--json]
+Note: Use --from-env <ENV_VAR> to inject passwords/tokens directly from a local environment variable so secrets never enter prompts, shell args, or tool output.
 `,
   eval: `Usage: uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
 Note: ext: targets default to safe isolated-world eval (zero Runtime.enable). Do NOT pass --allow-main-eval for normal DOM reads or window.close().
@@ -878,6 +897,7 @@ async function main() {
       body = { target, steps: Array.isArray(steps) ? steps : steps.steps };
     }
     if (flags.human) body.human = true;
+    if (flags.activate) body.activate = true;
     if (flags.foreground) body.foreground = true;
     if (flags.observe) body.observe = true;
     if (flags.hud) body.hud = true;
@@ -886,6 +906,28 @@ async function main() {
     if (flags.session) body.session = String(flags.session);
     if (flags.revision) body.uiTreeRevision = Number.parseInt(String(flags.revision), 10);
     if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
+
+    // Resolve client-side fromEnv secret placeholders on fill steps before posting to gateway
+    if (Array.isArray(body.steps)) {
+      const resolvedSteps = [];
+      for (let i = 0; i < body.steps.length; i++) {
+        const s = body.steps[i];
+        if (s && s.op === 'fill' && s.fromEnv !== undefined) {
+          if (s.value !== undefined) {
+            return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Step ${i} fill cannot specify both value and fromEnv` } }, 400, asJson);
+          }
+          const envRes = resolveCliEnvSecret(s.fromEnv);
+          if (!envRes.ok) {
+            return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Step ${i} fill: ${envRes.message}` } }, 400, asJson);
+          }
+          const { fromEnv: _drop, ...rest } = s;
+          resolvedSteps.push({ ...rest, value: envRes.value, secret: true });
+        } else {
+          resolvedSteps.push(s);
+        }
+      }
+      body.steps = resolvedSteps;
+    }
 
     const res = await apiCall('POST', '/act', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
@@ -927,22 +969,35 @@ async function main() {
         }
       }
     } else {
-      const effectiveVal = flags.selector && val === undefined ? refOrToken : val;
-      if (effectiveVal === undefined) {
-        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'fill requires <value>' } }, 400, asJson);
+      const fromEnv = flags['from-env'];
+      let effectiveVal = flags.selector && val === undefined ? refOrToken : val;
+      let isSecret = false;
+      if (fromEnv !== undefined) {
+        if (flags.selector ? (refOrToken !== undefined) : (val !== undefined)) {
+          return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'fill cannot combine positional <value> with --from-env' } }, 400, asJson);
+        }
+        const envRes = resolveCliEnvSecret(fromEnv);
+        if (!envRes.ok) {
+          return failAndExit({ ok: false, error: { code: 'invalid_args', message: envRes.message } }, 400, asJson);
+        }
+        effectiveVal = envRes.value;
+        isSecret = true;
+      } else if (effectiveVal === undefined) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'fill requires <value> or --from-env <ENV_VAR>' } }, 400, asJson);
       }
       if (isWin) {
         step = { op: 'set_value', elementToken: refOrToken, value: String(effectiveVal) };
       } else {
         step = flags.selector
-          ? { op: 'fill', selector: String(flags.selector), value: String(effectiveVal) }
-          : { op: 'fill', ref: refOrToken, value: String(effectiveVal) };
+          ? { op: 'fill', selector: String(flags.selector), value: String(effectiveVal), ...(isSecret ? { secret: true } : {}) }
+          : { op: 'fill', ref: refOrToken, value: String(effectiveVal), ...(isSecret ? { secret: true } : {}) };
       }
     }
     const body = {
       target,
       steps: [step],
       human: Boolean(flags.human),
+      ...(flags.activate ? { activate: true } : {}),
       foreground: Boolean(flags.foreground),
       observe: Boolean(flags.observe),
       ...(flags.hud ? { hud: true } : {}),

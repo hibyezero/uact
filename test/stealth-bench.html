@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>uact Behavioral & Stealth Biometrics Bench</title>
+<style>
+  body { font-family: system-ui, sans-serif; padding: 40px; height: 2600px; background: #111; color: #eee; }
+  .row { display: flex; gap: 360px; margin-bottom: 60px; }
+  button { width: 220px; height: 56px; font-size: 16px; cursor: pointer; }
+  input { width: 420px; height: 42px; font-size: 16px; padding: 6px 10px; }
+</style>
+</head>
+<body>
+  <h1>uact Behavioral Biometrics Bench</h1>
+  <div class="row">
+    <button id="btnA" type="button">Target Button A</button>
+    <button id="btnB" type="button">Target Button B</button>
+  </div>
+  <div>
+    <label for="txt">Test Input: </label>
+    <input id="txt" type="text" placeholder="Type here" />
+  </div>
+  <div style="margin-top: 20px;">
+    <label for="pwd">Password: </label>
+    <input id="pwd" type="password" placeholder="Secret here" />
+  </div>
+  <div style="margin-top: 24px;">
+    <div id="track" style="position:relative;width:320px;height:40px;background:#222;border:1px solid #444;border-radius:8px;">
+      <button id="knob" type="button" style="position:absolute;left:4px;top:4px;width:48px;height:32px;background:#3b82f6;color:#fff;border:0;border-radius:6px;">Drag</button>
+    </div>
+    <div id="dragVal" style="margin-top:6px;font-size:13px;color:#9ca3af;">drag=0px</div>
+  </div>
+  <pre id="out"></pre>
+<script>
+(() => {
+  // 1. Runtime.enable console.debug getter trap
+  let runtimeEnableLeaked = false;
+  try {
+    const err = new Error('trap');
+    Object.defineProperty(err, 'stack', {
+      get() { runtimeEnableLeaked = true; return ''; }
+    });
+    console.debug(err);
+  } catch {}
+
+  const cdpGlobals = Object.getOwnPropertyNames(window).filter(
+    k => /^cdc_|__playwright|__puppeteer|__pwInitScripts|__webdriver/i.test(k)
+  );
+
+  const moves = [];
+  const clicks = [];
+  const downMap = new Map();
+  const keyDwells = [];
+  const keyDowns = [];
+  const inputEvents = [];
+  const wheels = [];
+  let activePress = null;
+  const knob = document.getElementById('knob');
+  const dragEvents = [];
+  let dragging = false;
+  let dragStartX = 0;
+  let dragDeltaX = 0;
+
+  knob.addEventListener('mousedown', (e) => {
+    dragging = true;
+    dragStartX = e.clientX;
+    dragEvents.push({ type: 'down', x: e.clientX, y: e.clientY, buttons: e.buttons, trusted: e.isTrusted });
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    moves.push({ t: performance.now(), x: e.clientX, y: e.clientY, trusted: e.isTrusted });
+    if (dragging && (e.buttons & 1)) {
+      dragDeltaX = Math.max(0, Math.min(260, Math.round(e.clientX - dragStartX)));
+      knob.style.left = `${4 + dragDeltaX}px`;
+      document.getElementById('dragVal').textContent = `drag=${dragDeltaX}px`;
+      dragEvents.push({ type: 'move', x: e.clientX, y: e.clientY, buttons: e.buttons, trusted: e.isTrusted });
+    }
+  }, true);
+
+  document.addEventListener('mousedown', (e) => {
+    activePress = { t: performance.now(), x: e.clientX, y: e.clientY, target: e.target?.id || '', trusted: e.isTrusted };
+  }, true);
+
+  document.addEventListener('mouseup', (e) => {
+    if (dragging) {
+      dragging = false;
+      dragEvents.push({ type: 'up', x: e.clientX, y: e.clientY, buttons: e.buttons, trusted: e.isTrusted });
+    }
+    const now = performance.now();
+    if (activePress) {
+      clicks.push({
+        target: activePress.target,
+        x: e.clientX,
+        y: e.clientY,
+        downT: activePress.t,
+        upT: now,
+        dwellMs: +(now - activePress.t).toFixed(2),
+        trusted: activePress.trusted && e.isTrusted,
+      });
+      activePress = null;
+    }
+  }, true);
+
+  const txt = document.getElementById('txt');
+  txt.addEventListener('keydown', (e) => {
+    const t = performance.now();
+    keyDowns.push({ t, key: e.key, code: e.code, trusted: e.isTrusted });
+    downMap.set(e.code || e.key, t);
+  }, true);
+
+  txt.addEventListener('keyup', (e) => {
+    const t = performance.now();
+    const k = e.code || e.key;
+    const downT = downMap.get(k);
+    if (downT !== undefined) {
+      keyDwells.push({ key: e.key, code: e.code, dwellMs: +(t - downT).toFixed(2), trusted: e.isTrusted });
+      downMap.delete(k);
+    }
+  }, true);
+
+  txt.addEventListener('input', (e) => {
+    inputEvents.push({ t: performance.now(), inputType: e.inputType, data: e.data, trusted: e.isTrusted });
+  }, true);
+
+  window.addEventListener('wheel', (e) => {
+    wheels.push({ t: performance.now(), deltaY: e.deltaY, trusted: e.isTrusted });
+  }, { passive: true, capture: true });
+
+  function stats(arr) {
+    if (!arr.length) return { count: 0 };
+    const min = Math.min(...arr);
+    const max = Math.max(...arr);
+    const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
+    const variance = arr.reduce((a, b) => a + (b - avg) ** 2, 0) / arr.length;
+    return {
+      count: arr.length,
+      min: +min.toFixed(2),
+      avg: +avg.toFixed(2),
+      max: +max.toFixed(2),
+      std: +Math.sqrt(variance).toFixed(2),
+    };
+  }
+
+  function analyzeSegments() {
+    // Split moves by clicks
+    const segs = [];
+    let prevT = 0;
+    for (const c of clicks) {
+      const seg = moves.filter(m => m.t > prevT && m.t <= c.downT);
+      prevT = c.upT;
+      if (seg.length < 2) {
+        segs.push({ target: c.target, points: seg.length, distPx: 0, durationMs: 0, maxArcPx: 0, overshot: false, dts: [] });
+        continue;
+      }
+      const p0 = seg[0], pN = seg[seg.length - 1];
+      const dx = pN.x - p0.x, dy = pN.y - p0.y;
+      const dist = Math.hypot(dx, dy);
+      let maxArc = 0;
+      let overshot = false;
+      const dts = [];
+      for (let i = 1; i < seg.length; i++) {
+        dts.push(+(seg[i].t - seg[i - 1].t).toFixed(2));
+        if (dist > 1) {
+          const vx = seg[i].x - p0.x, vy = seg[i].y - p0.y;
+          const proj = (vx * dx + vy * dy) / dist;
+          const perp = Math.abs(vx * dy - vy * dx) / dist;
+          if (perp > maxArc) maxArc = perp;
+          if (proj > dist + 2) overshot = true;
+        }
+      }
+      segs.push({
+        target: c.target,
+        points: seg.length,
+        distPx: +dist.toFixed(1),
+        durationMs: +(pN.t - p0.t).toFixed(1),
+        maxArcPx: +maxArc.toFixed(1),
+        overshot,
+        dtStats: stats(dts),
+      });
+    }
+    return segs;
+  }
+
+  function exportReport() {
+    const btnAClicks = clicks.filter(c => c.target === 'btnA');
+    const btnARect = document.getElementById('btnA').getBoundingClientRect();
+    const btnACenter = { x: +(btnARect.left + btnARect.width / 2).toFixed(1), y: +(btnARect.top + btnARect.height / 2).toFixed(1) };
+    const uniqueBtnACoords = [...new Set(btnAClicks.map(c => `${c.x},${c.y}`))];
+
+    const flights = [];
+    for (let i = 1; i < keyDowns.length; i++) {
+      flights.push(+(keyDowns[i].t - keyDowns[i - 1].t).toFixed(2));
+    }
+    const wheelDts = [];
+    for (let i = 1; i < wheels.length; i++) {
+      wheelDts.push(+(wheels[i].t - wheels[i - 1].t).toFixed(2));
+    }
+
+    const report = {
+      stealth: {
+        runtimeEnableLeaked,
+        webdriver: navigator.webdriver,
+        cdpGlobals,
+        allMovesTrusted: moves.every(m => m.trusted),
+        allClicksTrusted: clicks.every(c => c.trusted),
+        allKeysTrusted: keyDowns.every(k => k.trusted) && keyDwells.every(k => k.trusted),
+        allWheelsTrusted: wheels.every(w => w.trusted),
+      },
+      mouse: {
+        totalMoves: moves.length,
+        totalClicks: clicks.length,
+        segments: analyzeSegments(),
+        clickDwellStatsMs: stats(clicks.map(c => c.dwellMs)),
+        btnACenter,
+        btnAClickCoords: btnAClicks.map(c => [c.x, c.y]),
+        btnAUniqueCoordCount: uniqueBtnACoords.length,
+      },
+      keyboard: {
+        finalValue: txt.value,
+        keydownCount: keyDowns.length,
+        dwellStatsMs: stats(keyDwells.map(d => d.dwellMs)),
+        dwellUnder5msCount: keyDwells.filter(d => d.dwellMs < 5).length,
+        flightStatsMs: stats(flights),
+        inputTypes: inputEvents.reduce((acc, e) => { acc[e.inputType] = (acc[e.inputType] || 0) + 1; return acc; }, {}),
+      },
+      wheel: {
+        count: wheels.length,
+        deltas: wheels.map(w => w.deltaY),
+        dtStatsMs: stats(wheelDts),
+      },
+      drag: {
+        finalDeltaPx: dragDeltaX,
+        moveCountWithButtons1: dragEvents.filter(e => e.type === 'move' && (e.buttons & 1)).length,
+        allTrusted: dragEvents.every(e => e.trusted),
+      },
+    };
+    document.getElementById('out').textContent = JSON.stringify(report, null, 2);
+    return report;
+  }
+
+  document.getElementById('out').dataset.ready = '1';
+  // Expose via DOM button/event so isolated world can trigger export cleanly without touching main window globals!
+  document.addEventListener('uact:export-report', () => exportReport());
+})();
+</script>
+</body>
+</html>

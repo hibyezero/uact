@@ -146,7 +146,7 @@ function appendAudit(auditFile, entry) {
   } catch {}
 }
 
-// Minimal CDP method allowlist for POST /ext-cdp (maitian zero-port driver; strictly blocks Runtime.enable/Network.*/Storage.*)
+// Minimal CDP method allowlist for POST /ext-cdp (zero-port extension CDP proxy; strictly blocks Runtime.enable/Network.*/Storage.*)
 const EXT_CDP_ALLOWED_METHODS = new Set([
   'Runtime.evaluate',
   'DOM.setFileInputFiles',
@@ -782,7 +782,8 @@ export function createGatewayServer({
               const attachBudget = Math.min(5000, Math.max(1500, ctx.remainingMs()));
               await extHub.attachTab(parsed.instanceId, parsed.tabId, attachBudget);
               await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Page.enable', {}, null, Math.min(3000, attachBudget)).catch(() => {});
-              await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, null, Math.min(3000, attachBudget)).catch(() => {});
+              // Deliberately do NOT keep Emulation.setFocusEmulationEnabled(true) pinned across attaches
+              // (avoids hidden tabs falsely reporting document.hasFocus() === true to anti-bot scripts).
               extCdpReadyTabs.add(parsed.lockKey);
             };
 
@@ -988,9 +989,43 @@ export function createGatewayServer({
               }
               if (pathname === '/act') {
                 if (isBrowser) {
+                  let resolvedSteps = body.steps;
+                  if (Array.isArray(body.steps)) {
+                    resolvedSteps = body.steps.map((step, idx) => {
+                      if (!step || step.op !== 'fill' || step.fromEnv === undefined || step.value !== undefined) {
+                        return step;
+                      }
+                      const envName = String(step.fromEnv || '').trim();
+                      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) {
+                        const err = new Error(`Step ${idx} fill fromEnv has invalid variable name`);
+                        err.code = 'invalid_args';
+                        err.status = 400;
+                        throw err;
+                      }
+                      const secretVal = env?.[envName];
+                      if (typeof secretVal !== 'string' || secretVal.length === 0) {
+                        const err = new Error(`Step ${idx} fill fromEnv variable "${envName}" is not set or empty`);
+                        err.code = 'invalid_args';
+                        err.status = 400;
+                        throw err;
+                      }
+                      const { fromEnv: _drop, ...rest } = step;
+                      return { ...rest, value: secretVal, secret: true };
+                    });
+                  }
+                  if (Boolean(body.activate) && parsed.kind === 'ext' && extHub) {
+                    await extHub.bringToFront(
+                      parsed.instanceId,
+                      parsed.tabId,
+                      Math.min(3000, Math.max(1000, ctx.remainingMs())),
+                    ).catch(() => null);
+                    // Wait for Chrome tab activation + debugger infobar layout animation to settle
+                    await new Promise((r) => setTimeout(r, 250));
+                  }
                   const keepHud = hudAutoTabs.has(parsed.lockKey);
                   const actBody = {
                     ...body,
+                    steps: resolvedSteps,
                     hud: Boolean(body.hud) || keepHud,
                     keepHud,
                     checkTakeover: async () => getOwner(parsed.lockKey) === 'user_in_control',
