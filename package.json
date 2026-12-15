@@ -20,7 +20,7 @@
     "uact": "./uact.mjs"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/v25.test.mjs test/linux.test.mjs",
+    "test": "node --test test/unit.test.mjs test/v25.test.mjs test/linux.test.mjs test/adb.test.mjs",
     "daemon:start": "node ./uact.mjs daemon start",
     "daemon:stop": "node ./uact.mjs daemon stop",
     "health": "node ./uact.mjs health"

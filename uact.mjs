@@ -290,14 +290,16 @@ const ALLOWED_FLAGS_BY_CMD = {
   snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
   shot: new Set(['foreground', 'session', 'timeout', 'json']),
   act: new Set(['steps', 'steps-file', 'stdin', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
-  click: new Set(['selector', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
+  click: new Set(['selector', 'x', 'y', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
   fill: new Set(['selector', 'from-env', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
   key: new Set(['human', 'foreground', 'observe', 'json']),
   press: new Set(['human', 'foreground', 'observe', 'json']),
   hotkey: new Set(['human', 'foreground', 'observe', 'json']),
+  scroll: new Set(['ref', 'delta-x', 'delta-y', 'direction', 'duration', 'human', 'observe', 'json']),
+  drag: new Set(['from-ref', 'to-ref', 'dx', 'dy', 'x1', 'y1', 'x2', 'y2', 'duration', 'human', 'observe', 'json']),
   eval: new Set(['expr', 'stdin', 'isolated', 'allow-main-eval', 'no-await', 'json']),
   upload: new Set(['ref', 'selector', 'trigger-ref', 'trigger-selector', 'files', 'human', 'json']),
-  launch: new Set(['minimized', 'json']),
+  launch: new Set(['target', 'minimized', 'json']),
   kill: new Set(['json']),
   'render-video': new Set([
     'out',
@@ -549,7 +551,7 @@ export function resolveStepsFromEnv(steps, env = process.env) {
     const s = steps[i];
     const field = s && typeof s === 'object' ? FROM_ENV_OP_FIELD[s.op] : null;
     if (field && s.fromEnv !== undefined) {
-      if (s[field] !== undefined) {
+      if (s[field] !== undefined || ((s.op === 'type' || s.op === 'type_text') && s.value !== undefined)) {
         return {
           ok: false,
           message: `Step ${i} ${s.op} cannot specify both ${field} and fromEnv`,
@@ -572,7 +574,7 @@ export function resolveStepsFromEnv(steps, env = process.env) {
 }
 
 function usage() {
-  return `uact v2.6 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
+  return `uact v2.6 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) + Android ADB CLI
 Usage (recommended: uact ... or node uact.mjs ...):
   uact health [--json]
   uact alias set <name> <instanceId> | list | rm <name> [--json]
@@ -590,15 +592,24 @@ Usage (recommended: uact ... or node uact.mjs ...):
   uact shot <target> [outPath] [--json]
   uact key|press <target> <key> [--human] [--observe] [--json]
   uact hotkey <target> <Control+a|...> [--human] [--observe] [--json]
+  uact scroll <target> [deltaY] [--delta-x <n>] [--delta-y <n>] [--direction <up|down|left|right>] [--ref <ref>] [--duration <ms>] [--human] [--observe] [--json]
+  uact drag <target> (<fromRef> <toRef> | --from-ref <r> --to-ref <r> | --x1 <n> --y1 <n> --x2 <n> --y2 <n>) [--duration <ms>] [--human] [--observe] [--json]
   uact act <target> (--steps '<json>' | --steps-file <path> | --stdin) [--human] [--activate] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--delay-ms <n>] [--json]
   uact eval <extTarget|cdpTarget> (--expr '<js>' | --stdin) [--isolated] [--allow-main-eval] [--no-await] [--json]
   uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
-  uact click <target> <refOrToken> [--selector <css>] [--hold-ms <n>] [--human] [--activate] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--json]
+  uact click <target> <refOrToken> [--selector <css>] [--x <n> --y <n>] [--hold-ms <n>] [--human] [--activate] [--foreground] [--observe] [--hud] [--auto-front-on-block] [--json]
   uact fill <target> <refOrToken> (<value> | --from-env <ENV_VAR>) [--selector <css>] [--human] [--activate] [--observe] [--hud] [--auto-front-on-block] [--json]
-  uact launch <app> [--minimized] [--json]
+  uact launch (<app> | <adbTarget> <packageOrComponent>) [--target <adbTarget>] [--minimized] [--json]
   uact kill <pid> [--json]
   uact render-video <htmlPathOrUrl> --out <out.mp4> [--width 1920] [--height 1080] [--fps 24] [--duration <sec>] [--frames <n>] [--crf 17] [--preset medium] [--ffmpeg <path>] [--browser <chrome|edge|path>] [--json]
   uact daemon start|stop|status|restart [--port ${DEFAULT_PORT}] [--browser-only] [--json]
+
+Target formats:
+  ext:<instanceId>:<tabId>   Chrome/Edge extension tab
+  cdp:<port>:<targetId>      Whitelisted CDP tab
+  win:<pid>:<windowId>       Native Windows UIA window
+  lin:<windowId>             Native Linux X11/Wayland/AT-SPI2 window (also lin:<pid>:<windowId>)
+  adb:<serial>               Android device via ADB (USB or host:port)
 
 Browser --steps ops (for "uact act <ext|cdp> --steps '<json>'"):
   {"op":"click","ref":"...","holdMs":0} | {"op":"drag","ref":"...","toRef":"..."} (or {"dx":120,"dy":0} / {"x1":...,"y1":...,"x2":...,"y2":...})
@@ -608,6 +619,11 @@ Browser --steps ops (for "uact act <ext|cdp> --steps '<json>'"):
   {"op":"wait_text","text":"已成功提交|Thank you","timeoutMs":10000} | {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
   {"op":"verify","checks":[{"type":"url_contains","value":"/done"}],"stableSamples":2,"timeoutMs":5000}
   {"op":"key","key":"Enter"} | {"op":"hotkey","keys":["Control","a"]} | {"op":"scroll","deltaY":500}
+
+Android --steps ops (for "uact act adb:<serial> --steps '<json>'"):
+  {"op":"click","ref":"a1:5"} | {"op":"click","x":540,"y":1200} | {"op":"fill","ref":"a1:3","value":"..."} (or "fromEnv":"MY_SECRET")
+  {"op":"key","key":"Back|Home|Enter|KEYCODE_..."} | {"op":"scroll","deltaY":600} | {"op":"drag","ref":"a1:2","toRef":"a1:8"}
+  {"op":"launch","package":"com.android.settings"} (or "com.android.settings/.Settings") | {"op":"shot","screenshotPath":"..."} | {"op":"wait","ms":500}
 Run "uact <command> --help" for per-command details.
 `;
 }
@@ -632,8 +648,17 @@ Browser (ext:/cdp:) step ops:
 
 Desktop (win: / lin:) step ops:
   click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill (lin: also supports shot)
+
+Android (adb:) step ops:
+  click | fill | type | key | press_key | scroll | drag | shot | launch | wait
 Tip: Pass --activate on anti-bot pages with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier mouse paths.
 Tip: On PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
+`,
+  scroll: `Usage: uact scroll <target> [deltaY] [--delta-x <n>] [--delta-y <n>] [--direction <up|down|left|right>] [--ref <ref>] [--duration <ms>] [--human] [--observe] [--json]
+Example: uact scroll adb:emulator-5554 600 --human
+`,
+  drag: `Usage: uact drag <target> (<fromRef> <toRef> | --from-ref <r> --to-ref <r> | --dx <n> --dy <n> | --x1 <n> --y1 <n> --x2 <n> --y2 <n>) [--duration <ms>] [--human] [--observe] [--json]
+Example: uact drag adb:emulator-5554 a1:2 a1:8 --human
 `,
   fill: `Usage: uact fill <target> <refOrToken> (<value> | --from-env <ENV_VAR>) [--selector <css>] [--human] [--activate] [--observe] [--hud] [--auto-front-on-block] [--json]
 Note: Use --from-env <ENV_VAR> to inject passwords/tokens directly from a local environment variable so secrets never enter prompts, shell args, or tool output.
@@ -793,7 +818,10 @@ async function main() {
             }).join(',')}]`
           : '';
         const dt = d.desktop || d.cua;
-        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+        const adbStr = d.adb?.enabled
+          ? `ready(${d.adb?.devices?.online ?? 0})`
+          : (d.adb?.available ? `no_devices(0)` : (d.adb?.reason || 'disabled'));
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} adb=${adbStr} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
       },
     });
     return;
@@ -958,6 +986,19 @@ async function main() {
         lines.push(`CDP_PAGES (${d.pages.length}):`);
         for (const p of d.pages) {
           lines.push(`  ${p.target}  ${JSON.stringify(p.title)}  ${p.url}`);
+        }
+        const android = Array.isArray(d.android) ? d.android : [];
+        const androidUnavailable = Array.isArray(d.androidUnavailable) ? d.androidUnavailable : [];
+        lines.push(`ANDROID_DEVICES (${android.length}):`);
+        for (const a of android) {
+          const meta = [a.model ? `model=${a.model}` : null, a.product ? `product=${a.product}` : null, a.transportId != null ? `transport=${a.transportId}` : null].filter(Boolean).join(' ');
+          lines.push(`  ${a.target}${meta ? `  ${meta}` : ''}`);
+        }
+        if (androidUnavailable.length > 0) {
+          lines.push(`ANDROID_UNAVAILABLE (${androidUnavailable.length}):`);
+          for (const a of androidUnavailable) {
+            lines.push(`  ${a.target}  [${a.state}]${a.detail ? ` ${a.detail}` : ''}`);
+          }
         }
         return lines.join('\n');
       },
@@ -1130,14 +1171,23 @@ async function main() {
     const target = pos[0];
     const refOrToken = pos[1];
     const val = pos[2];
-    if (!target || (!refOrToken && !flags.selector)) {
+    const hasCoords = flags.x !== undefined && flags.y !== undefined;
+    if (!target || (!refOrToken && !flags.selector && !(cmd === 'click' && hasCoords))) {
       return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Usage: uact ${cmd} <target> <refOrToken> [value]` } }, 400, asJson);
     }
     const isDesktop = target.startsWith('win:') || target.startsWith('lin:');
+    const isAdb = target.startsWith('adb:');
     let step;
     if (cmd === 'click') {
       if (isDesktop) {
         step = { op: 'click', elementToken: refOrToken };
+      } else if (isAdb && hasCoords) {
+        step = { op: 'click', x: Number(flags.x), y: Number(flags.y) };
+        if (flags['hold-ms'] !== undefined) step.holdMs = Number.parseInt(String(flags['hold-ms']), 10);
+      } else if (isAdb && /^\d+\s*,\s*\d+$/.test(String(refOrToken || ''))) {
+        const [cx, cy] = String(refOrToken).split(',').map((n) => Number.parseInt(n.trim(), 10));
+        step = { op: 'click', x: cx, y: cy };
+        if (flags['hold-ms'] !== undefined) step.holdMs = Number.parseInt(String(flags['hold-ms']), 10);
       } else {
         step = flags.selector ? { op: 'click', selector: String(flags.selector) } : { op: 'click', ref: refOrToken };
         if (flags['hold-ms'] !== undefined) {
@@ -1194,7 +1244,84 @@ async function main() {
     return;
   }
 
+  if (cmd === 'scroll') {
+    const target = pos[0];
+    if (!target) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact scroll <target> [deltaY] [--delta-x <n>] [--delta-y <n>] [--direction <up|down|left|right>] [--ref <ref>]' } }, 400, asJson);
+    }
+    const step = { op: 'scroll' };
+    if (flags.ref) step.ref = String(flags.ref);
+    if (flags.direction) step.direction = String(flags.direction);
+    if (flags['delta-x'] !== undefined) step.deltaX = Number(flags['delta-x']);
+    if (flags['delta-y'] !== undefined) step.deltaY = Number(flags['delta-y']);
+    else if (pos[1] !== undefined) step.deltaY = Number(pos[1]);
+    if (flags.duration !== undefined) step.durationMs = Number.parseInt(String(flags.duration), 10);
+    const res = await apiCall('POST', '/act', {
+      target,
+      steps: [step],
+      human: Boolean(flags.human),
+      observe: Boolean(flags.observe),
+    });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => (d.observe ? `OK completed=${d.completedSteps}\n---\n${d.observe}` : `OK completed=${d.completedSteps}`),
+    });
+    return;
+  }
+
+  if (cmd === 'drag') {
+    const target = pos[0];
+    if (!target) {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact drag <target> (<fromRef> <toRef> | --from-ref <r> --to-ref <r> | --x1 <n> --y1 <n> --x2 <n> --y2 <n>)' } }, 400, asJson);
+    }
+    const step = { op: 'drag' };
+    const fromRef = flags['from-ref'] ? String(flags['from-ref']) : pos[1];
+    const toRef = flags['to-ref'] ? String(flags['to-ref']) : pos[2];
+    if (fromRef) step.ref = fromRef;
+    if (toRef) step.toRef = toRef;
+    if (flags.dx !== undefined) step.dx = Number(flags.dx);
+    if (flags.dy !== undefined) step.dy = Number(flags.dy);
+    if (flags.x1 !== undefined) step.x1 = Number(flags.x1);
+    if (flags.y1 !== undefined) step.y1 = Number(flags.y1);
+    if (flags.x2 !== undefined) step.x2 = Number(flags.x2);
+    if (flags.y2 !== undefined) step.y2 = Number(flags.y2);
+    if (flags.duration !== undefined) step.durationMs = Number.parseInt(String(flags.duration), 10);
+    const res = await apiCall('POST', '/act', {
+      target,
+      steps: [step],
+      human: Boolean(flags.human),
+      observe: Boolean(flags.observe),
+    });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => (d.observe ? `OK completed=${d.completedSteps}\n---\n${d.observe}` : `OK completed=${d.completedSteps}`),
+    });
+    return;
+  }
+
   if (cmd === 'launch') {
+    const adbTarget = flags.target ? String(flags.target) : (pos[0]?.startsWith('adb:') ? pos[0] : null);
+    if (adbTarget) {
+      const pkg = flags.target ? pos[0] : pos[1];
+      if (!pkg) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact launch <adbTarget> <packageOrComponent> | uact launch <packageOrComponent> --target <adbTarget>' } }, 400, asJson);
+      }
+      const res = await apiCall('POST', '/act', {
+        target: adbTarget,
+        steps: [{ op: 'launch', package: pkg }],
+      });
+      if (!res.ok) return failAndExit(res.data, res.status, asJson);
+      printOutput(res.data, {
+        asJson,
+        formatter: (d) => {
+          const r0 = d.results?.[0];
+          return `LAUNCHED target=${d.target} package=${r0?.package || pkg}${r0?.component ? ` component=${r0.component}` : ''}`;
+        },
+      });
+      return;
+    }
     const app = pos[0];
     if (!app) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact launch <app>' } }, 400, asJson);
     const launchTarget = process.platform === 'win32' ? 'win:launch' : 'lin:launch';
