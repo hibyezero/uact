@@ -1,13 +1,15 @@
 ---
 name: uact-browser-desktop
-description: "100% self-developed, zero-dependency, zero-external-binary Chrome/Edge extension bridge + native Windows UIA desktop CLI (uact v2.6) for AI agents. Handles stealth real-browser biometrics, isolated-world HUD cursor, lock-free human handoff (wait-human), rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, secret --from-env injection, drag gestures, passive challenge hints, semantic AX diffs, native desktop windows, and offscreen HTML-to-MP4 rendering."
+description: "100% self-developed, zero-dependency, zero-bundled-binary Chrome/Edge extension bridge + native Windows UIA & Linux X11/Wayland/AT-SPI2 desktop + Android ADB + 3-engine local OCR CLI (uact v2.7) for AI agents. Handles stealth real-browser biometrics, isolated-world HUD cursor, lock-free human handoff (wait-human), rich-text editors, Closed Shadow DOM, OOPIF iframes, hidden file uploads, secret --from-env injection, drag gestures, passive challenge hints, semantic AX diffs, Android adb: control, local OCR (uact ocr / click_ocr), and offscreen HTML-to-MP4 rendering."
 ---
 
-# uact v2.6 Agent Playbook (Browser + Native Windows Desktop Control)
+# uact v2.7 Agent Playbook (Browser + Windows/Linux Desktop + Android ADB + Local OCR)
 
-**TL;DR**: `uact` is a 100% self-developed, zero-dependency, zero-external-binary Node.js (>=20) CLI (`uact ...` if linked via `npm link`, or `node <path-to-uact>/uact.mjs ...`) backed by a local daemon (`uactd`) that unifies:
+**TL;DR**: `uact` is a 100% self-developed, zero-dependency, zero-bundled-binary Node.js (>=20) CLI (`uact ...` if linked via `npm link`, or `node <path-to-uact>/uact.mjs ...`) backed by a local daemon (`uactd`) that unifies:
 - **Zero-port Chrome/Edge extension bridge (`ext:<instanceId>:<tabId>`)** — works inside your live browser profile without `--remote-debugging-port`, strictly scoped to tabs inside the `"UACT"` TabGroup, with isolated-world HUD cursor, lock-free human handoff (`wait-human`), realistic human biometrics (`--human --activate`), `--from-env` secret injection, and `verify` steady-state assertions.
-- **Built-in native Windows UIA desktop engine (`win:<pid>:<hwnd>`)** — powered directly by Windows .NET `UIAutomationClient` + Win32 APIs (no external driver binaries; automatically skipped on macOS/Linux), plus offscreen deterministic HTML-to-MP4 rendering (`render-video`).
+- **Native Windows & Linux desktop engines (`win:<pid>:<hwnd>` / `lin:<wid>`)** — built-in Windows .NET UIA + Win32 on Windows and zero-dep X11/Wayland/AT-SPI2 bridge on Linux (gracefully degrades on headless servers). See [`docs/LINUX.md`](./docs/LINUX.md).
+- **Android ADB channel (`adb:<serial>`)** — USB/wireless Android device & emulator control via standard `adb` (`snap`, `shot`, `click`, `fill`, `scroll`, `drag`, `launch`, `password="true"` redaction). See [`docs/ANDROID.md`](./docs/ANDROID.md).
+- **Zero-bundle 3-engine local OCR (`uact ocr` & `click_ocr`)** — auto-probes RapidOCR → WinRT OCR → Tesseract across all four channels and local image files, with isolated transient screenshots and zero page-text audit logs. See [`docs/OCR.md`](./docs/OCR.md).
 
 ---
 
@@ -26,7 +28,7 @@ description: "100% self-developed, zero-dependency, zero-external-binary Chrome/
 # Check daemon health and connected browser extension instances
 node <path-to-uact>/uact.mjs health
 
-# List all authorized targets (WINDOWS=win:<pid>:<hwnd> | EXT_PAGES=ext:<instId>:<tabId>)
+# List all authorized targets (WINDOWS=win:/lin: | EXT_PAGES=ext: | ANDROID_DEVICES=adb:)
 node <path-to-uact>/uact.mjs targets
 ```
 
@@ -109,27 +111,32 @@ Run `node <path-to-uact>/uact.mjs <cmd> --help` for full per-command help. On Wi
 | Key / Hotkey | `[{"op":"key","key":"Enter"}]` / `[{"op":"hotkey","keys":["Control","a"]}]` | Browser keyboard events |
 | Wait for text / disappearance | `[{"op":"wait_text","text":"Submitted\|Thank you","failText":"Required\|Invalid","timeoutMs":10000}]` / `[{"op":"wait_gone","text":"Uploading","timeoutMs":10000}]` | Pierces same-origin and OOPIF iframes; aborts in ~200ms on `failText` |
 | Coordinate click (icons/canvas) | `[{"op":"click","x":640,"y":360}]` | Supports `--human` cubic Bezier trajectory |
+| Click by OCR text (canvas/bitmap UI) | `[{"op":"click_ocr","text":"Submit","index":0,"exact":false,"minScore":0.5}]` | Works across `ext:`/`cdp:`/`win:`/`lin:`/`adb:`; returns `404 ocr_text_not_found` on miss |
 | Human drag (sliders/sort/crop) | `[{"op":"drag","ref":"<ref>","dx":180,"dy":0}]` | Also supports `toRef`/`toSelector`/`{x1,y1,x2,y2}`; guarantees `mouseReleased` |
-| Secret fill (zero LLM exposure) | `[{"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"}]` | Reads local env var; never echoes secret (`redacted:true`) |
+| Secret fill (zero LLM exposure) | `[{"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"}]` | Supports `fill`/`set_value`/`type`/`type_text`; never echoes secret (`redacted:true`) |
 | Steady-state verify | `[{"op":"verify","checks":[{"type":"url_contains","value":"/done"}],"stableSamples":2}]` | Navigation-tolerant tri-state assertion |
 | Scroll / Sleep | `[{"op":"scroll","deltaY":500}]` / `[{"op":"wait","ms":1000}]` | Single `wait` step max 10000ms |
-| Desktop `win:` key input | `[{"op":"press_key","key":"Enter"}]` | Background delivery by default; pass `--foreground` if a native dialog requires focus |
+| Desktop `win:` / `lin:` key input | `[{"op":"press_key","key":"Enter"}]` | Background delivery by default on Windows; pass `--foreground` if a native dialog requires focus |
 
 ---
 
-## 5. Native Windows Desktop Workflow (`win:` Targets)
+## 5. Native Desktop Workflows (`win:` & `lin:` Targets)
 
-On Windows interactive desktops, `uact` controls native desktop windows via built-in `.NET UIAutomationClient` + Win32 APIs (zero external binaries, UIA Patterns first so background clicks/edits avoid stealing focus):
+On Windows interactive desktops, `uact` controls native windows via built-in `.NET UIAutomationClient` + Win32 APIs (`win:<pid>:<hwnd>`). On Linux, `uact` binds directly to X11/Wayland + AT-SPI2 (`lin:<wid>` / `lin:<pid>:<wid>`), with POSIX `0700`/`0600` hardening and graceful `no_display` fallback on headless servers ([`docs/LINUX.md`](./docs/LINUX.md)):
 
 ```bash
-# Launch a whitelisted desktop app (configure extra apps via UACT_ALLOWED_APPS)
+# Launch a whitelisted desktop app (configure via UACT_ALLOWED_APPS)
 node <path-to-uact>/uact.mjs launch notepad
 
-# Snapshot UIA tree (tokens formatted as w<rev>:<idx>) & incremental diff
+# Windows UIA snapshot (w<rev>:<idx>) & incremental diff
 node <path-to-uact>/uact.mjs snap win:<pid>:<hwnd> --query "Edit|Button"
 node <path-to-uact>/uact.mjs fill win:<pid>:<hwnd> w1:3 "Hello native UIA"
 node <path-to-uact>/uact.mjs click win:<pid>:<hwnd> w1:4
 node <path-to-uact>/uact.mjs snap win:<pid>:<hwnd> --since latest
+
+# Linux X11/Wayland/AT-SPI2 snapshot & stdin-isolated secret fill
+node <path-to-uact>/uact.mjs snap lin:0x04600003 --query "button|text"
+node <path-to-uact>/uact.mjs act lin:0x04600003 --steps '[{"op":"fill","fromEnv":"APP_SECRET"}]'
 
 # Terminate only PIDs launched by uact
 node <path-to-uact>/uact.mjs kill <pid>
@@ -137,7 +144,43 @@ node <path-to-uact>/uact.mjs kill <pid>
 
 ---
 
-## 6. Offscreen Deterministic Video Rendering (`render-video`)
+## 6. Android ADB Workflow (`adb:` Targets)
+
+Control USB or wireless Android devices/emulators using standard `adb` with automatic `password="true"` redaction ([`docs/ANDROID.md`](./docs/ANDROID.md)):
+
+```bash
+# Compact uiautomator snapshot (a<rev>:<idx>) & incremental diff
+node <path-to-uact>/uact.mjs snap adb:emulator-5554 --forms
+node <path-to-uact>/uact.mjs snap adb:emulator-5554 --since latest
+
+# Click / secret fill / scroll / drag / launch / shot
+node <path-to-uact>/uact.mjs click adb:emulator-5554 a1:5 --human
+node <path-to-uact>/uact.mjs fill adb:emulator-5554 a1:3 --from-env APP_PASSWORD
+node <path-to-uact>/uact.mjs scroll adb:emulator-5554 600 --human
+node <path-to-uact>/uact.mjs drag adb:emulator-5554 a1:2 a1:8 --human
+node <path-to-uact>/uact.mjs launch adb:emulator-5554 com.android.settings
+node <path-to-uact>/uact.mjs shot adb:emulator-5554 ./android.png
+```
+
+---
+
+## 7. Zero-Bundle Local OCR (`uact ocr` & `click_ocr`)
+
+Fallback cleanly to local OCR on canvas UIs, bitmaps, or unlabeled controls across all four channels (`ext:`/`cdp:`/`win:`/`lin:`/`adb:`) or direct image files (auto-probes RapidOCR → WinRT OCR → Tesseract; see [`docs/OCR.md`](./docs/OCR.md)):
+
+```bash
+# Read text blocks + center coordinates
+node <path-to-uact>/uact.mjs ocr ext:<instId>:<tabId> --query "Submit|Confirm" --min-score 0.5
+node <path-to-uact>/uact.mjs ocr ./screen.png --engine rapidocr
+
+# Locate text & click directly inside act
+node <path-to-uact>/uact.mjs act win:<pid>:<hwnd> --foreground --steps '[{"op":"click_ocr","text":"Save","exact":true}]'
+node <path-to-uact>/uact.mjs act adb:emulator-5554 --steps '[{"op":"click_ocr","text":"Allow","minScore":0.6}]'
+```
+
+---
+
+## 8. Offscreen Deterministic Video Rendering (`render-video`)
 
 No daemon required, no desktop browser touched, zero Playwright dependency:
 

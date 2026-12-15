@@ -5,7 +5,7 @@
 <h1 align="center">uact</h1>
 
 <p align="center">
-  <strong>Zero-Port Chrome/Edge Extension Bridge + Native Windows Desktop UIA CLI for AI Agents</strong><br />
+  <strong>Zero-Port Chrome/Edge Extension + Native Windows/Linux Desktop + Android ADB + Local OCR CLI for AI Agents</strong><br />
   <sub>Built by <strong>ShipFirst / 跑通再说</strong> — <em>Ship first, talk later.</em></sub>
 </p>
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/hibyezero/uact/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/version-2.6.0-0ea5e9.svg" alt="v2.6.0" />
+  <img src="https://img.shields.io/badge/version-2.7.0-0ea5e9.svg" alt="v2.7.0" />
   <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node >= 20" />
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/external%20binaries-0-brightgreen.svg" alt="Zero External Binaries" />
@@ -24,7 +24,7 @@
 
 ---
 
-**uact** lets AI coding agents (Claude Code, Cursor, Codex, Antigravity, OpenClaw, etc.) drive both your **real Chrome / Edge tabs** (without launching a separate browser or exposing `--remote-debugging-port`) and **native Windows desktop windows** (via a built-in, self-developed Windows UI Automation engine) — **100% self-developed with zero third-party npm dependencies and zero external binaries**, featuring stealth real-browser biometrics, isolated-world cursor HUD, lock-free human handoff (`wait-human`), semantic AX diffs, `--from-env` secret redaction, and offscreen deterministic HTML-to-MP4 rendering (`render-video`).
+**uact** lets AI coding agents (Claude Code, Cursor, Codex, Antigravity, OpenClaw, etc.) drive your **real Chrome / Edge tabs** (`ext:`, without launching a separate browser or exposing `--remote-debugging-port`), **native Windows & Linux desktop windows** (`win:` / `lin:`), **Android devices & emulators** (`adb:`), and **zero-bundle 3-engine local OCR** (`uact ocr` + `click_ocr`) — **100% self-developed with zero third-party npm dependencies and zero bundled external binaries**, featuring stealth real-browser biometrics, isolated-world cursor HUD, lock-free human handoff (`wait-human`), semantic AX diffs, `--from-env` secret redaction, and offscreen deterministic HTML-to-MP4 rendering (`render-video`).
 
 ---
 
@@ -60,6 +60,14 @@ Traditional browser automation (Playwright / Puppeteer / patched Chromium forks)
 | **Token consumption per workflow** | **80%+ reduction** (`--forms`, `--frame`, `--since latest`, `--observe`) | Full DOM / screenshot every turn |
 | **Browser startup & login friction** | **Zero** — reuses your live Chrome/Edge session | Relaunch profile or open global debug port |
 | **Third-party runtime dependencies & external binaries** | **0** (100% self-developed Node.js >= 20 + MV3 JS + native Windows .NET UIA/Win32) | Hundreds of MB (browser binaries + external drivers + deps) |
+
+---
+
+## What's New in v2.7.0
+
+- **Full Linux Support & Zero-Dep Desktop Channel (`lin:`)** — Full POSIX hardening (`0700`/`0600` runtime/token files, XDG read-only install fallback, symlink-escape guards, `/proc/<pid>/cmdline` daemon stop validation, executable LF entrypoints), native Linux browser & `ffmpeg` auto-discovery for `ext:`/`render-video`, and zero-dep `LinuxBridge` across X11 (`wmctrl`/`xdotool`/`scrot`), Wayland (`ydotool`/`grim`), and AT-SPI2 semantic accessibility snapshots with `ROLE_PASSWORD_TEXT` redaction and stdin-only secret isolation. Graceful degradation on headless servers (`no_display`). See [`docs/LINUX.md`](./docs/LINUX.md).
+- **Android ADB Automation Channel (`adb:<serial>`)** — Zero-dep control of USB and wireless Android devices/emulators using standard Android `adb`: `uiautomator dump` semantic snapshots (`a<rev>:<idx>`) with quote-aware XML parsing and descendant `password="true"` redaction, `uact shot`/`scroll`/`drag`/`launch`, `--human` 30%–70% inner-box taps, `--from-env` secret input with zero plaintext/base64 error echo, and graceful degradation when `adb` or devices are absent. See [`docs/ANDROID.md`](./docs/ANDROID.md).
+- **Zero-Bundle 3-Engine Local OCR (`uact ocr` & `click_ocr`)** — Works across all four channels (`ext:`/`cdp:`, `win:`, `lin:`, `adb:`) plus local image files with **0 bundled weights and 0 npm deps**. Auto-probes **RapidOCR** (`rapidocr_onnxruntime`, cross-platform) → **Windows WinRT OCR** (built-in on Windows 10/11) → **Tesseract** (universal fallback). Returns compact token-efficient text+coordinate blocks (`uact ocr`) and supports direct text-based clicking (`{"op":"click_ocr","text":"Submit"}`) with isolated transient screenshots deleted unconditionally in `finally` and zero page-text written to `audit.jsonl`. See [`docs/OCR.md`](./docs/OCR.md).
 
 ---
 
@@ -102,8 +110,9 @@ git clone https://github.com/hibyezero/uact.git
 cd uact
 
 # Start the local gateway:
-# - Windows: enables BOTH browser extension bridge + native UIA desktop engine out of the box
-# - macOS / Linux: automatically runs in browser-only mode without error
+# - Windows: enables browser extension + native UIA desktop (`win:`) + Android (`adb:`) + local OCR out of the box
+# - Linux: enables browser extension + native X11/Wayland/AT-SPI2 desktop (`lin:`, graceful degrade on headless) + Android (`adb:`) + local OCR
+# - macOS: enables browser extension + Android (`adb:`) + local OCR automatically without error
 node uact.mjs daemon start
 ```
 
@@ -154,7 +163,26 @@ node uact.mjs launch notepad
 node uact.mjs snap win:<pid>:<hwnd>
 node uact.mjs fill win:<pid>:<hwnd> w1:3 "Hello from native UIA"
 node uact.mjs snap win:<pid>:<hwnd> --since latest
+
+# (Linux) Native X11/Wayland/AT-SPI2 desktop control — see docs/LINUX.md
+node uact.mjs snap lin:0x04600003
+node uact.mjs act lin:0x04600003 --steps '[{"op":"fill","fromEnv":"APP_SECRET"}]'
+
+# (Android) ADB device/emulator control — see docs/ANDROID.md
+node uact.mjs snap adb:emulator-5554 --forms
+node uact.mjs scroll adb:emulator-5554 600 --human
+node uact.mjs launch adb:emulator-5554 com.android.settings
+
+# (All Channels + Local Images) Zero-bundle 3-engine local OCR — see docs/OCR.md
+node uact.mjs ocr ext:<instId>:<tabId> --query "Submit|Confirm"
+node uact.mjs act adb:emulator-5554 --steps '[{"op":"click_ocr","text":"Allow","minScore":0.6}]'
 ```
+
+### Channel Guides
+
+- [`docs/LINUX.md`](./docs/LINUX.md) — Linux install (`npm link`), POSIX permissions, X11/Wayland/AT-SPI2 setup & headless mode
+- [`docs/ANDROID.md`](./docs/ANDROID.md) — Android USB/Wireless ADB setup, `adb:<serial>` commands & security model
+- [`docs/OCR.md`](./docs/OCR.md) — Local 3-engine OCR (RapidOCR / WinRT / Tesseract), `uact ocr` & `click_ocr`
 
 ---
 
@@ -180,8 +208,8 @@ uact is designed around **defense in depth**:
 | **Mutual Auth** | CLI uses per-boot 256-bit Bearer token (`.runtime/gateway.json`). Extension uses challenge-response **mutual HMAC-SHA256** over RFC 6455 WebSocket pinned to `chrome-extension://<PINNED_EXT_ID>`. |
 | **TabGroup Boundary** | Extension only lists, attaches, and controls tabs inside the `"UACT"` TabGroup. Detaches immediately if a tab leaves the group or navigates to a blocked host. |
 | **CDP Allowlist & Isolated World** | Strict allowlist of CDP methods (`Runtime.enable`, `Network.*`, `Storage.*`, `Browser.*` blocked). `uact eval` on `ext:` runs in an **isolated world** by default. |
-| **Secret Hygiene** | `fill --from-env` / `fromEnv` injects passwords locally without echoing values (`redacted: true`); `snap` redacts password/bullet-masked inputs to `[REDACTED]`. |
-| **File & Domain Guards** | Upload & screenshot paths are canonicalized (`fs.realpathSync`) and restricted to allowed roots (`UACT_UPLOAD_ROOTS`, OS tmpdir, CWD, `~/.uact`). Blocked hosts (`UACT_FORBIDDEN_URL_HOSTS`) and blocked CDP ports (`UACT_FORBIDDEN_CDP_PORTS`) are enforced across layers. |
+| **Secret Hygiene** | `fill --from-env` / `fromEnv` injects passwords locally without echoing values (`redacted: true`, stdin-only on Linux, zero plaintext/base64 error echo on ADB); `snap` redacts browser/AT-SPI2/Android `password="true"` fields to `[REDACTED]`; POSIX runtime/token files locked to `0700`/`0600`. |
+| **File, OCR & Domain Guards** | Upload & screenshot paths are canonicalized (`fs.realpathSync`) with symlink-escape blocking and restricted to allowed roots (`UACT_UPLOAD_ROOTS`, OS tmpdir, CWD, `~/.uact`). Transient OCR screenshots live in isolated `ocr-tmp/` (`0700`/`0600`), are unlinked in `finally`, and never log recognized page text to `audit.jsonl`. Blocked hosts (`UACT_FORBIDDEN_URL_HOSTS`) and CDP ports (`UACT_FORBIDDEN_CDP_PORTS`) are enforced across layers. |
 
 ---
 
@@ -197,7 +225,9 @@ uact is designed around **defense in depth**:
 | `UACT_FORBIDDEN_URL_HOSTS` | `gemini.google.com,bard.google.com` | Extra comma-separated hostnames to block (merged with defaults) |
 | `UACT_ALLOWED_CDP_PORTS` | `9222,9332,9444,9445,9446` | Comma-separated raw CDP port allowlist |
 | `UACT_FORBIDDEN_CDP_PORTS` | `9223` | Extra comma-separated CDP ports permanently blocked |
-| `UACT_ALLOWED_APPS` | `notepad` (`C:\Windows\System32\notepad.exe`) | Semicolon-separated Windows `alias=C:\abs\path.exe` whitelist for `uact launch` |
+| `UACT_ALLOWED_APPS` | `notepad` (Win) / opt-in (Linux) | Whitelist for desktop `uact launch` (`alias=/abs/path`, `;` Win / `:` POSIX) |
+| `UACT_ADB_PATH` / `UACT_ADB_ALLOWED_PACKAGES` | Auto-discovered `adb` / unrestricted | Override `adb` absolute path or restrict launchable Android packages ([`docs/ANDROID.md`](./docs/ANDROID.md)) |
+| `UACT_OCR_ENGINE` / `UACT_OCR_LANG` | `auto` / engine default | Select OCR engine (`auto\|rapidocr\|winrt\|tesseract`) & language hint ([`docs/OCR.md`](./docs/OCR.md)) |
 
 ---
 
@@ -206,10 +236,10 @@ uact is designed around **defense in depth**:
 ```bash
 npm test
 # or
-node --test test/unit.test.mjs test/v25.test.mjs
+node --test test/unit.test.mjs test/v25.test.mjs test/linux.test.mjs test/adb.test.mjs test/ocr.test.mjs
 ```
 
-All **36 offline unit tests** run in ~2.6s with zero external dependencies (covering RFC 6455 framing, mutual HMAC handshake, multi-frame AX diffing, password redaction, human biometrics & `drag` validation, passive challenge detection, lock-free ownership / `wait-human`, HUD isolation, `verify` tri-state assertions, `render-video` guards, native UIA snapshot diffing, and CLI argument validation).
+All **80 offline unit tests** run in ~3s with zero external dependencies (covering RFC 6455 framing, mutual HMAC handshake, multi-frame AX diffing, password redaction, human biometrics & `drag`, passive challenge detection, lock-free ownership / `wait-human`, HUD isolation, `verify` tri-state assertions, `render-video` guards, native Windows UIA & Linux X11/Wayland/AT-SPI2 desktop hardening, Android `adb:` XML redaction & security guards, 3-engine local OCR / `click_ocr` isolation, and CLI validation).
 
 Optional local live-browser benchmarks included:
 - [`test/bench6.html`](./test/bench6.html) + [`test/e2e-bench.mjs`](./test/e2e-bench.mjs) — 6-challenge web automation benchmark.

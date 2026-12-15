@@ -576,7 +576,7 @@ export function resolveStepsFromEnv(steps, env = process.env) {
 }
 
 function usage() {
-  return `uact v2.6 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) + Android ADB CLI
+  return `uact v2.7 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) + Android ADB + Local OCR CLI
 Usage (recommended: uact ... or node uact.mjs ...):
   uact health [--json]
   uact alias set <name> <instanceId> | list | rm <name> [--json]
