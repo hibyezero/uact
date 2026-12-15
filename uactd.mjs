@@ -29,6 +29,7 @@ import {
 import { KeyedMutex, MutexError } from './lib/mutex.mjs';
 import { WinBridge, WinBridgeError } from './lib/win-bridge.mjs';
 import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
+import { AdbBridge, AdbError } from './lib/adb-bridge.mjs';
 import { attachUpgradeHandler } from './lib/ws-server.mjs';
 import { ExtHub } from './lib/ext-hub.mjs';
 import { ensureHud, pollHudSignal, probeHudSignal, removeHud } from './lib/hud-overlay.mjs';
@@ -207,6 +208,7 @@ export function createGatewayServer({
   env = process.env,
   cuaBridge,
   cdpBridge,
+  adbBridge = null,
   extHub = null,
   mutex = new KeyedMutex({ maxQueue: 16 }),
   auditFile = null,
@@ -331,7 +333,7 @@ export function createGatewayServer({
     const handleErr = (err, auditMeta = null) => {
       let status = 500;
       if (typeof err?.status === 'number') status = err.status;
-      else if (err instanceof WinBridgeError || err instanceof CdpError || err instanceof MutexError) status = err.status;
+      else if (err instanceof WinBridgeError || err instanceof CdpError || err instanceof AdbError || err instanceof MutexError) status = err.status;
       const code = err?.code || 'internal_error';
       const defaultRetry = status >= 400 && status < 500 && status !== 409 && status !== 422 ? 'safe' : 'unsafe';
       const retry = err?.retry || defaultRetry;
@@ -368,6 +370,9 @@ export function createGatewayServer({
               }))
             : [],
         };
+        const adbHealth = adbBridge
+          ? await adbBridge.healthAsync()
+          : { enabled: false, available: false, status: 'disabled', reason: 'not_configured', devices: { online: 0, unavailable: 0 } };
         return sendJson(res, 200, {
           ok: true,
           pid: process.pid,
@@ -381,6 +386,7 @@ export function createGatewayServer({
           cua: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
           desktop: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
           cdp: cdpBridge ? cdpBridge.stats() : { activeSockets: 0, cachedSnapshots: 0 },
+          adb: adbHealth,
           ext: extWithAliases,
           ownership: { userInControlCount: tabOwnership.size },
           mutex: mutex.stats(),
@@ -884,12 +890,13 @@ export function createGatewayServer({
           extPagesPromise = extHub.listAllTabs(3000);
         }
 
-        const [windows, extPagesRaw, pages] = await Promise.all([
+        const [windows, extPagesRaw, pages, adbDevices] = await Promise.all([
           cuaBridge && cuaBridge.enabled
             ? mutex.run('cua:desktop', (ctx) => cuaBridge.listWindowsUnlocked(winFilter, ctx), { deadlineMs })
             : Promise.resolve([]),
           extPagesPromise,
           cdpBridge && ports.length > 0 ? cdpBridge.listPagesOnPorts(ports, 3000) : Promise.resolve([]),
+          adbBridge ? adbBridge.listDevices({ remainingMs: () => deadlineMs - Date.now() }) : Promise.resolve({ online: [], unavailable: [] }),
         ]);
 
         const aliases = readAliases(effectiveRuntimeDir);
@@ -900,7 +907,72 @@ export function createGatewayServer({
             })
           : [];
 
-        return sendJson(res, 200, { ok: true, windows, extPages, pages });
+        return sendJson(res, 200, {
+          ok: true,
+          windows,
+          extPages,
+          pages,
+          android: adbDevices.online,
+          androidUnavailable: adbDevices.unavailable,
+        });
+      }
+
+      // POST /shot
+      if (req.method === 'POST' && pathname === '/shot') {
+        const body = await readJsonBody(req);
+        const parsed = parseTarget(body.target);
+        if (!parsed.ok || parsed.kind === 'win_launch') {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: 'invalid_target',
+              retry: 'safe',
+              message: '/shot requires win:<pid>:<window_id>, ext:<instanceId>:<tabId>, cdp:<port>:<targetId>, or adb:<serial>',
+            },
+          });
+        }
+        if (parsed.kind === 'cdp') {
+          const portCheck = isCdpPortAllowed(parsed.port, env);
+          if (!portCheck.allowed) {
+            return sendJson(res, 403, { ok: false, error: { code: portCheck.code, retry: 'safe', message: portCheck.message } });
+          }
+        }
+        if (parsed.kind === 'adb' && !adbBridge) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: { code: 'adb_disabled', retry: 'safe', message: 'Android ADB channel is not enabled' },
+          });
+        }
+        const rawShotPath =
+          typeof body.screenshotPath === 'string' && body.screenshotPath.trim()
+            ? body.screenshotPath.trim()
+            : (typeof body.outPath === 'string' && body.outPath.trim() ? body.outPath.trim() : '');
+        const outPath = rawShotPath || path.join(os.tmpdir(), `uact-shot-${Date.now()}.png`);
+        const reqTimeout = Math.min(
+          MAX_TIMEOUT_MS,
+          Math.max(1000, Number.isInteger(body.timeoutMs) ? body.timeoutMs : DEFAULT_TIMEOUT_MS),
+        );
+        const deadlineMs = Date.now() + reqTimeout;
+        const auditMeta = { target: parsed.raw, ops: ['shot'] };
+        try {
+          const result = await mutex.run(
+            parsed.lockKey,
+            async (ctx) => {
+              if (parsed.kind === 'adb') {
+                return adbBridge.shotUnlocked(parsed, outPath, ctx);
+              }
+              if (parsed.kind === 'win') {
+                return cuaBridge.snapWindowUnlocked(parsed, { ...body, noSnap: true, maxElements: 1, screenshotPath: outPath }, ctx);
+              }
+              return cdpBridge.snapUnlocked(parsed, { ...body, noSnap: true, screenshotPath: outPath }, ctx);
+            },
+            { deadlineMs },
+          );
+          appendAudit(auditFile, { ts: new Date().toISOString(), route: pathname, target: parsed.raw, ops: ['shot'], durationMs: Date.now() - t0, ok: true, errorCode: null });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return handleErr(err, auditMeta);
+        }
       }
 
       // POST /snap | /act | /eval | /upload
@@ -921,7 +993,13 @@ export function createGatewayServer({
         if (pathname === '/snap' && parsed.kind === 'win_launch') {
           return sendJson(res, 400, {
             ok: false,
-            error: { code: 'invalid_target', retry: 'safe', message: '/snap requires win:<pid>:<window_id>, ext:<instanceId>:<tabId>, or cdp:<port>:<targetId>' },
+            error: { code: 'invalid_target', retry: 'safe', message: '/snap requires win:<pid>:<window_id>, ext:<instanceId>:<tabId>, cdp:<port>:<targetId>, or adb:<serial>' },
+          });
+        }
+        if (parsed.kind === 'adb' && !adbBridge) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: { code: 'adb_disabled', retry: 'safe', message: 'Android ADB channel is not enabled' },
           });
         }
         if (parsed.kind === 'cdp') {
@@ -978,40 +1056,51 @@ export function createGatewayServer({
         };
 
         try {
+          const resolveFromEnvSteps = (rawSteps) => {
+            if (!Array.isArray(rawSteps)) return rawSteps;
+            return rawSteps.map((step, idx) => {
+              if (!step || (step.op !== 'fill' && step.op !== 'type') || step.fromEnv === undefined) {
+                return step;
+              }
+              if (step.op === 'fill' && step.value !== undefined) return step;
+              if (step.op === 'type' && (step.text !== undefined || step.value !== undefined)) return step;
+              const envName = String(step.fromEnv || '').trim();
+              if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) {
+                const err = new Error(`Step ${idx} ${step.op} fromEnv has invalid variable name`);
+                err.code = 'invalid_args';
+                err.status = 400;
+                throw err;
+              }
+              const secretVal = env?.[envName];
+              if (typeof secretVal !== 'string' || secretVal.length === 0) {
+                const err = new Error(`Step ${idx} ${step.op} fromEnv variable "${envName}" is not set or empty`);
+                err.code = 'invalid_args';
+                err.status = 400;
+                throw err;
+              }
+              const { fromEnv: _drop, ...rest } = step;
+              return step.op === 'type'
+                ? { ...rest, text: secretVal, secret: true }
+                : { ...rest, value: secretVal, secret: true };
+            });
+          };
+
           const result = await mutex.run(
             parsed.lockKey,
             async (ctx) => {
               if (pathname === '/snap') {
+                if (parsed.kind === 'adb') return adbBridge.snapUnlocked(parsed, body, ctx);
                 return parsed.kind === 'win'
                   ? cuaBridge.snapWindowUnlocked(parsed, body, ctx)
                   : cdpBridge.snapUnlocked(parsed, body, ctx);
               }
               if (pathname === '/act') {
+                if (parsed.kind === 'adb') {
+                  const resolvedSteps = resolveFromEnvSteps(body.steps);
+                  return adbBridge.actUnlocked(parsed, { ...body, steps: resolvedSteps }, ctx);
+                }
                 if (isBrowser) {
-                  let resolvedSteps = body.steps;
-                  if (Array.isArray(body.steps)) {
-                    resolvedSteps = body.steps.map((step, idx) => {
-                      if (!step || step.op !== 'fill' || step.fromEnv === undefined || step.value !== undefined) {
-                        return step;
-                      }
-                      const envName = String(step.fromEnv || '').trim();
-                      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) {
-                        const err = new Error(`Step ${idx} fill fromEnv has invalid variable name`);
-                        err.code = 'invalid_args';
-                        err.status = 400;
-                        throw err;
-                      }
-                      const secretVal = env?.[envName];
-                      if (typeof secretVal !== 'string' || secretVal.length === 0) {
-                        const err = new Error(`Step ${idx} fill fromEnv variable "${envName}" is not set or empty`);
-                        err.code = 'invalid_args';
-                        err.status = 400;
-                        throw err;
-                      }
-                      const { fromEnv: _drop, ...rest } = step;
-                      return { ...rest, value: secretVal, secret: true };
-                    });
-                  }
+                  const resolvedSteps = resolveFromEnvSteps(body.steps);
                   if (Boolean(body.activate) && parsed.kind === 'ext' && extHub) {
                     await extHub.bringToFront(
                       parsed.instanceId,
@@ -1184,10 +1273,13 @@ async function main() {
 
   const integrityLevel = await detectIntegrityLevel();
   const cuaBridge = new WinBridge({ env: process.env, enabled: !browserOnly });
+  const adbBridge = new AdbBridge({ env: process.env, enabled: true });
   const token = crypto.randomBytes(32).toString('hex');
   const extToken = crypto.randomBytes(32).toString('hex');
   const extHub = new ExtHub({ extToken, env: process.env });
   const cdpBridge = new CdpBridge({ env: process.env, extHub });
+
+  await adbBridge.probe().catch(() => {});
 
   if (!browserOnly && cuaBridge.enabled) {
     try {
@@ -1252,6 +1344,7 @@ async function main() {
     env: process.env,
     cuaBridge,
     cdpBridge,
+    adbBridge,
     extHub,
     auditFile: rt.auditFile,
     integrityLevel,
