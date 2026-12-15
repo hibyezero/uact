@@ -1,7 +1,7 @@
 {
   "name": "uact",
   "version": "2.6.0",
-  "description": "Zero-port Chrome/Edge extension + native Windows UIA CLI for AI agents. Stealth real-browser control, human biometrics, lock-free human handoff, semantic AX diff & offscreen HTML-to-MP4 rendering — by ShipFirst.",
+  "description": "Zero-port Chrome/Edge extension + native Windows UIA & Linux X11/Wayland/AT-SPI2 CLI for AI agents. Stealth real-browser control, human biometrics, lock-free human handoff, semantic AX diff & offscreen HTML-to-MP4 rendering — by ShipFirst.",
   "type": "module",
   "license": "MIT",
   "author": "ShipFirst (跑通再说)",
@@ -20,7 +20,7 @@
     "uact": "./uact.mjs"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/v25.test.mjs",
+    "test": "node --test test/unit.test.mjs test/v25.test.mjs test/linux.test.mjs",
     "daemon:start": "node ./uact.mjs daemon start",
     "daemon:stop": "node ./uact.mjs daemon stop",
     "health": "node ./uact.mjs health"
@@ -30,6 +30,10 @@
     "browser-automation",
     "desktop-automation",
     "windows-uia",
+    "linux",
+    "x11",
+    "wayland",
+    "at-spi2",
     "chrome-extension",
     "cdp",
     "accessibility-tree",

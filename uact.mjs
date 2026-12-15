@@ -1,5 +1,7 @@
+#!/usr/bin/env node
 import cp from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -33,20 +35,177 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function readGatewayInfo() {
-  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined);
-  if (!fs.existsSync(rt.gatewayFile)) {
-    return { ok: false, code: 'unreachable', message: `Gateway not running (${rt.gatewayFile} not found). Run: node uact.mjs daemon start` };
+export function readGatewayInfo({
+  runtimeDir = undefined,
+  env = process.env,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+} = {}) {
+  const rt = getRuntimePaths(runtimeDir ?? (env?.UACT_RUNTIME_DIR || undefined), env);
+  if (!existsSync(rt.gatewayFile)) {
+    return { ok: false, code: 'unreachable', message: `Gateway not running (${rt.gatewayFile} not found). Run: node uact.mjs daemon start`, rt };
   }
   try {
-    const info = JSON.parse(fs.readFileSync(rt.gatewayFile, 'utf8'));
-    if (!info || !info.port || !info.token) {
-      return { ok: false, code: 'token_unreadable', message: `Malformed gateway metadata: ${rt.gatewayFile}` };
+    const info = JSON.parse(readFileSync(rt.gatewayFile, 'utf8'));
+    if (!info || typeof info !== 'object' || !Number.isInteger(info.port) || info.port <= 0 || info.port > 65535 || typeof info.token !== 'string' || !info.token) {
+      return { ok: false, code: 'token_unreadable', message: `Malformed gateway metadata: ${rt.gatewayFile}`, rt };
+    }
+    if (!Number.isInteger(info.pid) || info.pid <= 1) {
+      return { ok: false, code: 'token_unreadable', invalidPid: true, message: `Malformed gateway metadata (invalid pid=${JSON.stringify(info.pid)}): ${rt.gatewayFile}`, rt };
     }
     return { ok: true, info, rt };
   } catch (err) {
-    return { ok: false, code: 'token_unreadable', message: `Cannot read gateway token file (${rt.gatewayFile}): ${err.message}` };
+    return { ok: false, code: 'token_unreadable', message: `Cannot read gateway token file (${rt.gatewayFile}): ${err.message}`, rt };
   }
+}
+
+export function isLinuxUactdProcess(pid, { readFileSync = fs.readFileSync } = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return { match: false, reason: 'invalid_pid' };
+  }
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    const parts = String(raw || '').split('\0').filter(Boolean);
+    const matched = parts.some((p) => /(?:^|[\\/])uactd\.mjs$/.test(p));
+    return matched ? { match: true, reason: 'matched' } : { match: false, reason: 'cmdline_mismatch' };
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ESRCH') {
+      return { match: false, reason: 'not_running' };
+    }
+    return { match: false, reason: 'unreadable' };
+  }
+}
+
+function safeRemoveStaleGateway(rt, expectedInfo, { existsSync = fs.existsSync, readFileSync = fs.readFileSync, unlinkSync = fs.unlinkSync } = {}) {
+  try {
+    if (!rt?.gatewayFile || !existsSync(rt.gatewayFile)) return false;
+    if (expectedInfo) {
+      try {
+        const cur = JSON.parse(readFileSync(rt.gatewayFile, 'utf8'));
+        if (cur && (cur.pid !== expectedInfo.pid || cur.token !== expectedInfo.token)) {
+          return false;
+        }
+      } catch {
+        // Malformed file: safe to unlink
+      }
+    }
+    unlinkSync(rt.gatewayFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function stopGatewayDaemon({
+  env = process.env,
+  runtimeDir = undefined,
+  platform = process.platform,
+  apiCallFn = apiCall,
+  killFn = process.kill,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+  unlinkSync = fs.unlinkSync,
+  sleepFn = sleep,
+} = {}) {
+  const gw = readGatewayInfo({ runtimeDir, env, existsSync, readFileSync });
+  if (!gw.ok) {
+    if (gw.invalidPid) {
+      const staleCleaned = safeRemoveStaleGateway(gw.rt, null, { existsSync, readFileSync, unlinkSync });
+      return {
+        ok: true,
+        alreadyStopped: true,
+        refusedKill: true,
+        staleCleaned,
+        reason: 'invalid_pid',
+        warning: `${gw.message}; refused to signal invalid pid${staleCleaned ? ' and removed stale gateway.json' : ''}`,
+      };
+    }
+    return { ok: true, alreadyStopped: true };
+  }
+
+  const pid = gw.info.pid;
+  if (!Number.isInteger(pid) || pid <= 1) {
+    const staleCleaned = safeRemoveStaleGateway(gw.rt, gw.info, { existsSync, readFileSync, unlinkSync });
+    return {
+      ok: true,
+      alreadyStopped: true,
+      refusedKill: true,
+      staleCleaned,
+      reason: 'invalid_pid',
+      warning: `Refused to signal invalid pid=${JSON.stringify(pid)}${staleCleaned ? ' and removed stale gateway.json' : ''}`,
+    };
+  }
+
+  const checkLinuxTarget = () => {
+    if (platform !== 'linux') return { allow: true };
+    const procCheck = isLinuxUactdProcess(pid, { readFileSync });
+    return procCheck.match ? { allow: true } : { allow: false, reason: procCheck.reason };
+  };
+
+  const res = await apiCallFn('POST', '/shutdown', {}, { timeoutMs: 5000 });
+  let sigtermSent = false;
+  if (!res.ok && platform !== 'win32') {
+    const check = checkLinuxTarget();
+    if (!check.allow) {
+      const staleCleaned = safeRemoveStaleGateway(gw.rt, gw.info, { existsSync, readFileSync, unlinkSync });
+      return {
+        ok: true,
+        alreadyStopped: true,
+        refusedKill: true,
+        staleCleaned,
+        reason: check.reason,
+        warning: check.reason === 'not_running'
+          ? `uactd (pid=${pid}) is no longer running${staleCleaned ? '; removed stale gateway.json' : ''}.`
+          : `Refused to send SIGTERM to pid=${pid}: /proc/${pid}/cmdline does not match uactd.mjs (${check.reason})${staleCleaned ? '; removed stale gateway.json' : ''}.`,
+      };
+    }
+    try {
+      killFn(pid, 'SIGTERM');
+      sigtermSent = true;
+    } catch {}
+  }
+
+  let exited = false;
+  for (let i = 0; i < 75; i++) {
+    await sleepFn(100);
+    try {
+      killFn(pid, 0);
+    } catch {
+      exited = true;
+      break;
+    }
+    if (i === 35 && !sigtermSent && platform !== 'win32') {
+      const check = checkLinuxTarget();
+      if (!check.allow) {
+        const staleCleaned = safeRemoveStaleGateway(gw.rt, gw.info, { existsSync, readFileSync, unlinkSync });
+        return {
+          ok: true,
+          alreadyStopped: true,
+          refusedKill: true,
+          staleCleaned,
+          reason: check.reason,
+          warning: `Refused to send SIGTERM to pid=${pid}: /proc/${pid}/cmdline does not match uactd.mjs (${check.reason})${staleCleaned ? '; removed stale gateway.json' : ''}.`,
+        };
+      }
+      try {
+        killFn(pid, 'SIGTERM');
+        sigtermSent = true;
+      } catch {}
+    }
+  }
+  if (!exited) {
+    return {
+      ok: false,
+      status: 504,
+      error: { code: 'shutdown_timeout', message: `uactd (pid=${pid}) did not exit within 7.5s after /shutdown` },
+    };
+  }
+  return {
+    ok: true,
+    stoppedPid: pid,
+    shutdownResp: res.data,
+    ...(sigtermSent ? { signal: 'SIGTERM' } : {}),
+  };
 }
 
 async function apiCall(method, route, body = null, { timeoutMs = 30_000 } = {}) {
@@ -265,33 +424,27 @@ async function handleDaemon(sub, flags) {
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, {
       asJson,
-      formatter: (d) =>
-        `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} cua=${d.cua?.status}(v${d.cua?.version || '?'}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`,
+      formatter: (d) => {
+        const dt = d.desktop || d.cua;
+        return `uactd RUNNING pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || `v${dt?.version || '?'}`}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets}`;
+      },
     });
     return;
   }
 
   if (sub === 'stop') {
-    const gw = readGatewayInfo();
-    if (!gw.ok) {
-      printOutput({ ok: true, alreadyStopped: true }, { asJson, formatter: () => 'uactd is not running.' });
+    const stopRes = await stopGatewayDaemon();
+    if (!stopRes.ok) {
+      return failAndExit({ ok: false, error: stopRes.error }, stopRes.status || 504, asJson);
+    }
+    if (stopRes.alreadyStopped) {
+      printOutput(stopRes, {
+        asJson,
+        formatter: (d) => (d.warning ? d.warning : 'uactd is not running.'),
+      });
       return;
     }
-    const res = await apiCall('POST', '/shutdown', {}, { timeoutMs: 5000 });
-    const pid = gw.info.pid;
-    let exited = false;
-    for (let i = 0; i < 75; i++) {
-      await sleep(100);
-      try { process.kill(pid, 0); } catch { exited = true; break; }
-    }
-    if (!exited) {
-      return failAndExit(
-        { ok: false, error: { code: 'shutdown_timeout', message: `uactd (pid=${pid}) did not exit within 7.5s after /shutdown` } },
-        504,
-        asJson,
-      );
-    }
-    printOutput({ ok: true, stoppedPid: pid, shutdownResp: res.data }, { asJson, formatter: () => `uactd stopped (pid=${pid})` });
+    printOutput(stopRes, { asJson, formatter: (d) => `uactd stopped (pid=${d.stoppedPid})` });
     return;
   }
 
@@ -313,7 +466,7 @@ async function handleDaemon(sub, flags) {
     if (flags.port) spawnArgs.push('--port', String(flags.port));
     if (flags['browser-only']) spawnArgs.push('--browser-only');
 
-    fs.mkdirSync(rt.dir, { recursive: true });
+    fs.mkdirSync(rt.dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
     const child = cp.spawn(process.execPath, spawnArgs, {
       detached: true,
       windowsHide: true,
@@ -331,7 +484,7 @@ async function handleDaemon(sub, flags) {
           asJson,
           formatter: (d) => {
             const dt = d.desktop || d.cua;
-            return `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.version || '?'}) extId=${d.ext?.extId || '?'}`;
+            return `uactd STARTED pid=${d.pid} port=${d.port} integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'}) extId=${d.ext?.extId || '?'}`;
           },
         });
         return;
@@ -370,21 +523,57 @@ async function handleDaemon(sub, flags) {
   failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown daemon subcommand: ${sub}` } }, 400, asJson);
 }
 
-function resolveCliEnvSecret(varName) {
+const FROM_ENV_OP_FIELD = Object.freeze({
+  fill: 'value',
+  set_value: 'value',
+  type: 'text',
+  type_text: 'text',
+});
+
+function resolveCliEnvSecret(varName, env = process.env) {
   const name = String(varName || '').trim();
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
     return { ok: false, message: `Invalid --from-env variable name: ${JSON.stringify(name)} (expected [A-Za-z_][A-Za-z0-9_]*)` };
   }
-  const val = process.env[name];
+  const val = env?.[name];
   if (typeof val !== 'string' || val.length === 0) {
     return { ok: false, message: `Environment variable "${name}" is not set or empty` };
   }
   return { ok: true, value: val };
 }
 
+export function resolveStepsFromEnv(steps, env = process.env) {
+  if (!Array.isArray(steps)) return { ok: true, steps };
+  const resolvedSteps = [];
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    const field = s && typeof s === 'object' ? FROM_ENV_OP_FIELD[s.op] : null;
+    if (field && s.fromEnv !== undefined) {
+      if (s[field] !== undefined) {
+        return {
+          ok: false,
+          message: `Step ${i} ${s.op} cannot specify both ${field} and fromEnv`,
+        };
+      }
+      const envRes = resolveCliEnvSecret(s.fromEnv, env);
+      if (!envRes.ok) {
+        return {
+          ok: false,
+          message: `Step ${i} ${s.op}: ${envRes.message}`,
+        };
+      }
+      const { fromEnv: _drop, ...rest } = s;
+      resolvedSteps.push({ ...rest, [field]: envRes.value, secret: true });
+    } else {
+      resolvedSteps.push(s);
+    }
+  }
+  return { ok: true, steps: resolvedSteps };
+}
+
 function usage() {
-  return `uact v2.6 — Unified Native Windows Desktop (built-in UIA) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
-Usage (recommended: node uact.mjs ...):
+  return `uact v2.6 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) CLI
+Usage (recommended: uact ... or node uact.mjs ...):
   uact health [--json]
   uact alias set <name> <instanceId> | list | rm <name> [--json]
   uact targets [--ports 9222,9332] [--no-ext] [--instance <nameOrId>] [--app <name>] [--pid <n>] [--on-screen] [--json]
@@ -430,7 +619,7 @@ Browser (ext:/cdp:) step ops:
   click:     {"op":"click","ref":"<ref>"} | {"op":"click","selector":"<css>"} | {"op":"click","x":120,"y":80}
   drag:      {"op":"drag","ref":"<ref>","toRef":"<ref>"} | {"op":"drag","ref":"<ref>","dx":180,"dy":0} | {"op":"drag","x1":100,"y1":200,"x2":320,"y2":200}
   fill:      {"op":"fill","ref":"<ref>","value":"..."} | {"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"} (secret injected locally without echoing value)
-  type:      {"op":"type","text":"..."}
+  type:      {"op":"type","text":"..."} | {"op":"type","fromEnv":"MY_SECRET"}
   dialog:    {"op":"dialog","accept":true} (or "action":"accept"|"dismiss", optional "promptText":"...")
   navigate:  {"op":"navigate","url":"https://...","waitUntil":"load"|"domcontentloaded"}
   reload:    {"op":"reload"}
@@ -441,10 +630,10 @@ Browser (ext:/cdp:) step ops:
   wait_text: {"op":"wait_text","text":"已成功提交|Thank you","failText":"Field is Required|必填","timeoutMs":10000}
   wait_gone: {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
 
-Desktop (win:) step ops:
-  click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill
+Desktop (win: / lin:) step ops:
+  click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill (lin: also supports shot)
 Tip: Pass --activate on anti-bot pages with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier mouse paths.
-Tip: In PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
+Tip: On PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
 `,
   fill: `Usage: uact fill <target> <refOrToken> (<value> | --from-env <ENV_VAR>) [--selector <css>] [--human] [--activate] [--observe] [--hud] [--auto-front-on-block] [--json]
 Note: Use --from-env <ENV_VAR> to inject passwords/tokens directly from a local environment variable so secrets never enter prompts, shell args, or tool output.
@@ -459,7 +648,7 @@ Tip: Use --trigger-ref on visible upload buttons (even with pointer-events:none 
 Note: Use --forms to keep ONLY interactive form controls/labels (huge token saver); --frame iframe/main/0/1/<substr> filters frames; --tail keeps latest N elements from bottom; --no-snap with --screenshot skips AX tree capture.
 `,
   shot: `Usage: uact shot <target> [outPath] [--foreground] [--timeout <n>] [--json]
-Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png). For occluded GPU/Electron windows, pass --foreground.
+Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:/lin:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png). For occluded GPU/Electron windows, pass --foreground.
 `,
   key: `Usage: uact key <target> <key> [--human] [--foreground] [--observe] [--json] (alias: press)
 Example: uact key ext:abc:123 Enter
@@ -543,7 +732,7 @@ async function main() {
     const sub = pos[0] || 'list';
     const runtimeDir = process.env.UACT_RUNTIME_DIR || undefined;
     if (sub === 'list') {
-      const aliases = readAliases(runtimeDir);
+      const aliases = readAliases(runtimeDir, process.env);
       printOutput({ ok: true, aliases }, {
         asJson,
         formatter: (d) => {
@@ -564,9 +753,9 @@ async function main() {
           asJson,
         );
       }
-      const cur = readAliases(runtimeDir);
+      const cur = readAliases(runtimeDir, process.env);
       cur[name.trim()] = instId.trim();
-      const saved = writeAliases(cur, runtimeDir);
+      const saved = writeAliases(cur, runtimeDir, process.env);
       printOutput({ ok: true, name: name.trim(), instanceId: instId.trim(), aliases: saved }, {
         asJson,
         formatter: (d) => `ALIAS SET ${d.name} -> ${d.instanceId}`,
@@ -578,10 +767,10 @@ async function main() {
       if (!name) {
         return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact alias rm <name>' } }, 400, asJson);
       }
-      const cur = readAliases(runtimeDir);
+      const cur = readAliases(runtimeDir, process.env);
       const existed = Object.prototype.hasOwnProperty.call(cur, name);
       delete cur[name];
-      const saved = writeAliases(cur, runtimeDir);
+      const saved = writeAliases(cur, runtimeDir, process.env);
       printOutput({ ok: true, removed: name, existed, aliases: saved }, {
         asJson,
         formatter: (d) => (d.existed ? `ALIAS REMOVED ${d.removed}` : `ALIAS NOT FOUND ${d.removed}`),
@@ -604,7 +793,7 @@ async function main() {
             }).join(',')}]`
           : '';
         const dt = d.desktop || d.cua;
-        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
       },
     });
     return;
@@ -809,8 +998,8 @@ async function main() {
     const outPath = pos[1]
       ? path.resolve(String(pos[1]))
       : path.resolve(os.tmpdir(), `uact-shot-${Date.now()}.png`);
-    const isWin = target.startsWith('win:');
-    const body = isWin
+    const isDesktop = target.startsWith('win:') || target.startsWith('lin:');
+    const body = isDesktop
       ? { target, noSnap: true, maxElements: 1, screenshotPath: outPath, ...(flags.foreground ? { foreground: true } : {}) }
       : { target, noSnap: true, screenshotPath: outPath };
     if (flags.session) body.session = String(flags.session);
@@ -829,7 +1018,7 @@ async function main() {
     if (!target || pos.length < 2) {
       return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Usage: uact ${cmd} <target> <key|k1+k2>` } }, 400, asJson);
     }
-    const isWin = target.startsWith('win:');
+    const isDesktop = target.startsWith('win:') || target.startsWith('lin:');
     let step;
     if (cmd === 'hotkey') {
       const keys = pos.length === 2 ? String(pos[1]).split('+').map((s) => s.trim()).filter(Boolean) : pos.slice(1).map((s) => String(s).trim()).filter(Boolean);
@@ -839,7 +1028,7 @@ async function main() {
       step = { op: 'hotkey', keys };
     } else {
       const keyName = String(pos[1]);
-      step = isWin ? { op: 'press_key', key: keyName } : { op: 'key', key: keyName };
+      step = isDesktop ? { op: 'press_key', key: keyName } : { op: 'key', key: keyName };
     }
     const body = {
       target,
@@ -907,26 +1096,13 @@ async function main() {
     if (flags.revision) body.uiTreeRevision = Number.parseInt(String(flags.revision), 10);
     if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
 
-    // Resolve client-side fromEnv secret placeholders on fill steps before posting to gateway
+    // Resolve client-side fromEnv secret placeholders on fill/set_value/type/type_text steps before posting to gateway
     if (Array.isArray(body.steps)) {
-      const resolvedSteps = [];
-      for (let i = 0; i < body.steps.length; i++) {
-        const s = body.steps[i];
-        if (s && s.op === 'fill' && s.fromEnv !== undefined) {
-          if (s.value !== undefined) {
-            return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Step ${i} fill cannot specify both value and fromEnv` } }, 400, asJson);
-          }
-          const envRes = resolveCliEnvSecret(s.fromEnv);
-          if (!envRes.ok) {
-            return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Step ${i} fill: ${envRes.message}` } }, 400, asJson);
-          }
-          const { fromEnv: _drop, ...rest } = s;
-          resolvedSteps.push({ ...rest, value: envRes.value, secret: true });
-        } else {
-          resolvedSteps.push(s);
-        }
+      const envStepsRes = resolveStepsFromEnv(body.steps, process.env);
+      if (!envStepsRes.ok) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: envStepsRes.message } }, 400, asJson);
       }
-      body.steps = resolvedSteps;
+      body.steps = envStepsRes.steps;
     }
 
     const res = await apiCall('POST', '/act', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
@@ -957,10 +1133,10 @@ async function main() {
     if (!target || (!refOrToken && !flags.selector)) {
       return failAndExit({ ok: false, error: { code: 'invalid_args', message: `Usage: uact ${cmd} <target> <refOrToken> [value]` } }, 400, asJson);
     }
-    const isWin = target.startsWith('win:');
+    const isDesktop = target.startsWith('win:') || target.startsWith('lin:');
     let step;
     if (cmd === 'click') {
-      if (isWin) {
+      if (isDesktop) {
         step = { op: 'click', elementToken: refOrToken };
       } else {
         step = flags.selector ? { op: 'click', selector: String(flags.selector) } : { op: 'click', ref: refOrToken };
@@ -985,8 +1161,8 @@ async function main() {
       } else if (effectiveVal === undefined) {
         return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'fill requires <value> or --from-env <ENV_VAR>' } }, 400, asJson);
       }
-      if (isWin) {
-        step = { op: 'set_value', elementToken: refOrToken, value: String(effectiveVal) };
+      if (isDesktop) {
+        step = { op: 'set_value', elementToken: refOrToken, value: String(effectiveVal), ...(isSecret ? { secret: true } : {}) };
       } else {
         step = flags.selector
           ? { op: 'fill', selector: String(flags.selector), value: String(effectiveVal), ...(isSecret ? { secret: true } : {}) }
@@ -1021,8 +1197,9 @@ async function main() {
   if (cmd === 'launch') {
     const app = pos[0];
     if (!app) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact launch <app>' } }, 400, asJson);
+    const launchTarget = process.platform === 'win32' ? 'win:launch' : 'lin:launch';
     const res = await apiCall('POST', '/act', {
-      target: 'win:launch',
+      target: launchTarget,
       steps: [{ op: 'launch', app, startMinimized: Boolean(flags.minimized) }],
     });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
@@ -1039,7 +1216,8 @@ async function main() {
   if (cmd === 'kill') {
     const pid = Number.parseInt(pos[0], 10);
     if (!Number.isInteger(pid)) return failAndExit({ ok: false, error: { code: 'invalid_args', message: 'Usage: uact kill <pid>' } }, 400, asJson);
-    const res = await apiCall('POST', '/act', { target: 'win:launch', steps: [{ op: 'kill', pid }] });
+    const launchTarget = process.platform === 'win32' ? 'win:launch' : 'lin:launch';
+    const res = await apiCall('POST', '/act', { target: launchTarget, steps: [{ op: 'kill', pid }] });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, { asJson, formatter: () => `KILLED pid=${pid}` });
     return;
@@ -1087,7 +1265,18 @@ async function main() {
   failAndExit({ ok: false, error: { code: 'invalid_args', message: `Unknown command: ${cmd}` } }, 400, asJson);
 }
 
-main().catch((err) => {
-  process.stderr.write(`[uact:fatal] ${err?.message || err}\n`);
-  process.exit(1);
-});
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isMainEntry()) {
+  main().catch((err) => {
+    process.stderr.write(`[uact:fatal] ${err?.message || err}\n`);
+    process.exit(1);
+  });
+}

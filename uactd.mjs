@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import cp from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,8 +19,10 @@ import {
   getExtConfigPath,
   getForbiddenUrlHosts,
   getRuntimePaths,
+  hardenPathBestEffort,
   isBrowserTargetKind,
   isCdpPortAllowed,
+  isDesktopTargetKind,
   isForbiddenUrl,
   parseTarget,
   readAliases,
@@ -28,12 +31,19 @@ import {
 } from './lib/config.mjs';
 import { KeyedMutex, MutexError } from './lib/mutex.mjs';
 import { WinBridge, WinBridgeError } from './lib/win-bridge.mjs';
+import { LinuxBridge, LinuxBridgeError } from './lib/linux-bridge.mjs';
 import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
 import { attachUpgradeHandler } from './lib/ws-server.mjs';
 import { ExtHub } from './lib/ext-hub.mjs';
 import { ensureHud, pollHudSignal, probeHudSignal, removeHud } from './lib/hud-overlay.mjs';
 
-export function detectIntegrityLevel() {
+export function detectIntegrityLevel({ platform = process.platform, geteuid = process.geteuid } = {}) {
+  if (platform !== 'win32') {
+    if (typeof geteuid === 'function') {
+      return Promise.resolve(geteuid() === 0 ? 'root' : 'user');
+    }
+    return Promise.resolve('user');
+  }
   return new Promise((resolve) => {
     const child = cp.spawn('whoami.exe', ['/groups'], {
       windowsHide: true,
@@ -56,33 +66,6 @@ export function detectIntegrityLevel() {
       resolve('unknown');
     });
   });
-}
-
-function hardenPathBestEffort(targetPath, { isDir = false } = {}) {
-  try {
-    const user = os.userInfo().username;
-    if (!user) return;
-    const args = isDir
-      ? [
-          targetPath,
-          '/inheritance:r',
-          '/grant:r',
-          `${user}:(OI)(CI)(F)`,
-          'SYSTEM:(OI)(CI)(F)',
-          'BUILTIN\\Users:(OI)(CI)(RX)',
-          'NT AUTHORITY\\Authenticated Users:(OI)(CI)(RX)',
-        ]
-      : [
-          targetPath,
-          '/inheritance:r',
-          '/grant:r',
-          `${user}:(F)`,
-          'SYSTEM:(F)',
-          'BUILTIN\\Users:(R)',
-          'NT AUTHORITY\\Authenticated Users:(R)',
-        ];
-    cp.spawnSync('icacls.exe', args, { windowsHide: true, stdio: 'ignore', timeout: 2500 });
-  } catch {}
 }
 
 function safeEqualString(a, b) {
@@ -216,7 +199,7 @@ export function createGatewayServer({
   onShutdownRequest = null,
 } = {}) {
   const startedAt = Date.now();
-  const effectiveRuntimeDir = runtimeDir || getRuntimePaths(env?.UACT_RUNTIME_DIR || undefined).dir;
+  const effectiveRuntimeDir = runtimeDir || getRuntimePaths(env?.UACT_RUNTIME_DIR || undefined, env).dir;
   let boundPort = null;
 
   // Lock-free ownership map: key = target lockKey (ext:<instId>:<tabId> | cdp:<port>:<id>), value = 'user_in_control' (default 'agent')
@@ -331,7 +314,7 @@ export function createGatewayServer({
     const handleErr = (err, auditMeta = null) => {
       let status = 500;
       if (typeof err?.status === 'number') status = err.status;
-      else if (err instanceof WinBridgeError || err instanceof CdpError || err instanceof MutexError) status = err.status;
+      else if (err instanceof WinBridgeError || err instanceof LinuxBridgeError || err instanceof CdpError || err instanceof MutexError) status = err.status;
       const code = err?.code || 'internal_error';
       const defaultRetry = status >= 400 && status < 500 && status !== 409 && status !== 422 ? 'safe' : 'unsafe';
       const retry = err?.retry || defaultRetry;
@@ -375,8 +358,8 @@ export function createGatewayServer({
           uptimeMs: Date.now() - startedAt,
           integrityLevel,
           integrityWarning:
-            integrityLevel === 'High' || integrityLevel === 'System'
-              ? `Gateway running at ${integrityLevel} integrity; Medium clients can reach it via loopback.`
+            integrityLevel === 'High' || integrityLevel === 'System' || integrityLevel === 'root'
+              ? `Gateway running at ${integrityLevel} privilege; unprivileged local clients can reach it via loopback.`
               : null,
           cua: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
           desktop: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
@@ -912,17 +895,31 @@ export function createGatewayServer({
         }
 
         const isBrowser = isBrowserTargetKind(parsed.kind);
+        const isDesktop = isDesktopTargetKind(parsed.kind);
+        const isDesktopLaunch = parsed.kind === 'win_launch' || parsed.kind === 'lin_launch';
         if ((pathname === '/eval' || pathname === '/upload') && !isBrowser) {
           return sendJson(res, 400, {
             ok: false,
             error: { code: 'invalid_target', retry: 'safe', message: `${pathname} only supports ext:<instanceId>:<tabId> or cdp:<port>:<targetId> targets` },
           });
         }
-        if (pathname === '/snap' && parsed.kind === 'win_launch') {
+        if (pathname === '/snap' && isDesktopLaunch) {
           return sendJson(res, 400, {
             ok: false,
-            error: { code: 'invalid_target', retry: 'safe', message: '/snap requires win:<pid>:<window_id>, ext:<instanceId>:<tabId>, or cdp:<port>:<targetId>' },
+            error: { code: 'invalid_target', retry: 'safe', message: '/snap requires win:<pid>:<window_id>, lin:<wid>, ext:<instanceId>:<tabId>, or cdp:<port>:<targetId>' },
           });
+        }
+        if (isDesktop || isDesktopLaunch) {
+          if (!cuaBridge) {
+            return sendJson(res, 503, { ok: false, error: { code: 'desktop_disabled', retry: 'safe', message: 'Desktop bridge is disabled' } });
+          }
+          const bridgePlatform = cuaBridge.health?.()?.platform;
+          if (bridgePlatform === 'linux' && (parsed.kind === 'win' || parsed.kind === 'win_launch')) {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: `Target ${parsed.raw} is Windows-only; use lin:<wid> or lin:launch on Linux` } });
+          }
+          if (bridgePlatform === 'win32' && (parsed.kind === 'lin' || parsed.kind === 'lin_launch')) {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: `Target ${parsed.raw} is Linux-only; use win:<pid>:<wid> or win:launch on Windows` } });
+          }
         }
         if (parsed.kind === 'cdp') {
           const portCheck = isCdpPortAllowed(parsed.port, env);
@@ -982,7 +979,7 @@ export function createGatewayServer({
             parsed.lockKey,
             async (ctx) => {
               if (pathname === '/snap') {
-                return parsed.kind === 'win'
+                return isDesktop
                   ? cuaBridge.snapWindowUnlocked(parsed, body, ctx)
                   : cdpBridge.snapUnlocked(parsed, body, ctx);
               }
@@ -990,26 +987,28 @@ export function createGatewayServer({
                 if (isBrowser) {
                   let resolvedSteps = body.steps;
                   if (Array.isArray(body.steps)) {
+                    const fromEnvFieldByOp = { fill: 'value', set_value: 'value', type: 'text', type_text: 'text' };
                     resolvedSteps = body.steps.map((step, idx) => {
-                      if (!step || step.op !== 'fill' || step.fromEnv === undefined || step.value !== undefined) {
+                      const field = step && typeof step === 'object' ? fromEnvFieldByOp[step.op] : null;
+                      if (!field || step.fromEnv === undefined || step[field] !== undefined) {
                         return step;
                       }
                       const envName = String(step.fromEnv || '').trim();
                       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) {
-                        const err = new Error(`Step ${idx} fill fromEnv has invalid variable name`);
+                        const err = new Error(`Step ${idx} ${step.op} fromEnv has invalid variable name`);
                         err.code = 'invalid_args';
                         err.status = 400;
                         throw err;
                       }
                       const secretVal = env?.[envName];
                       if (typeof secretVal !== 'string' || secretVal.length === 0) {
-                        const err = new Error(`Step ${idx} fill fromEnv variable "${envName}" is not set or empty`);
+                        const err = new Error(`Step ${idx} ${step.op} fromEnv variable "${envName}" is not set or empty`);
                         err.code = 'invalid_args';
                         err.status = 400;
                         throw err;
                       }
                       const { fromEnv: _drop, ...rest } = step;
-                      return { ...rest, value: secretVal, secret: true };
+                      return { ...rest, [field]: secretVal, secret: true };
                     });
                   }
                   if (Boolean(body.activate) && parsed.kind === 'ext' && extHub) {
@@ -1136,17 +1135,17 @@ async function isExistingGatewayAlive(gatewayFile) {
 
 function writeAtomicJsonStrict(targetFile, payload, { retries = 5, hardenDir = false } = {}) {
   const dir = path.dirname(targetFile);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
   const json = JSON.stringify(payload, null, 2);
   let lastErr = null;
 
   for (let i = 0; i < retries; i++) {
     const tmpFile = path.join(dir, `.${path.basename(targetFile)}.${process.pid}.${i}.tmp`);
     try {
-      fs.writeFileSync(tmpFile, json, 'utf8');
+      fs.writeFileSync(tmpFile, json, { encoding: 'utf8', ...(process.platform !== 'win32' ? { mode: 0o600 } : {}) });
       fs.renameSync(tmpFile, targetFile);
-      if (hardenDir) hardenPathBestEffort(dir, { isDir: true });
-      hardenPathBestEffort(targetFile, { isDir: false });
+      if (hardenDir) hardenPathBestEffort(dir, { isDir: true, spawnSync: cp.spawnSync });
+      hardenPathBestEffort(targetFile, { isDir: false, spawnSync: cp.spawnSync });
       return;
     } catch (err) {
       lastErr = err;
@@ -1155,7 +1154,31 @@ function writeAtomicJsonStrict(targetFile, payload, { retries = 5, hardenDir = f
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
     }
   }
-  throw new Error(`Failed atomic write of ${targetFile} after ${retries} attempts: ${lastErr?.message || lastErr}`);
+  const wrapped = new Error(`Failed atomic write of ${targetFile} after ${retries} attempts: ${lastErr?.message || lastErr}`);
+  if (lastErr?.code) wrapped.code = lastErr.code;
+  throw wrapped;
+}
+
+export function publishExtConfigWithFallback(
+  primaryPath,
+  runtimeDir,
+  payload,
+  { writeFn = writeAtomicJsonStrict, logFn = () => {} } = {},
+) {
+  const fallbackPath = path.join(runtimeDir, 'ext-config.local.json');
+  try {
+    writeFn(primaryPath, payload, { retries: 5, hardenDir: false });
+    return { path: primaryPath, usedFallback: false };
+  } catch (err) {
+    const code = err?.code || '';
+    const isReadOnly = code === 'EACCES' || code === 'EROFS' || code === 'EPERM' || /EACCES|EROFS|EPERM/i.test(String(err?.message || ''));
+    if (isReadOnly && path.resolve(primaryPath) !== path.resolve(fallbackPath)) {
+      writeFn(fallbackPath, payload, { retries: 5, hardenDir: false });
+      logFn(`WARN ext config path "${primaryPath}" is not writable (${code || 'read-only'}); wrote extension config to fallback "${fallbackPath}". Set UACT_EXT_CONFIG_FILE if loading unpacked Chrome extension from a custom folder.`);
+      return { path: fallbackPath, usedFallback: true };
+    }
+    throw err;
+  }
 }
 
 async function main() {
@@ -1166,9 +1189,10 @@ async function main() {
   if (portIdx >= 0 && args[portIdx + 1]) {
     port = Number.parseInt(args[portIdx + 1], 10);
   }
-  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined);
-  const extConfigFile = getExtConfigPath(process.env);
-  fs.mkdirSync(rt.dir, { recursive: true });
+  const rt = getRuntimePaths(process.env.UACT_RUNTIME_DIR || undefined, process.env);
+  let actualExtConfigFile = getExtConfigPath(process.env);
+  fs.mkdirSync(rt.dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+  hardenPathBestEffort(rt.dir, { isDir: true, spawnSync: cp.spawnSync });
 
   const log = (msg) => {
     const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -1183,22 +1207,29 @@ async function main() {
   }
 
   const integrityLevel = await detectIntegrityLevel();
-  const cuaBridge = new WinBridge({ env: process.env, enabled: !browserOnly });
+  const cuaBridge = process.platform === 'win32'
+    ? new WinBridge({ env: process.env, enabled: !browserOnly })
+    : new LinuxBridge({ env: process.env, enabled: !browserOnly });
   const token = crypto.randomBytes(32).toString('hex');
   const extToken = crypto.randomBytes(32).toString('hex');
   const extHub = new ExtHub({ extToken, env: process.env });
   const cdpBridge = new CdpBridge({ env: process.env, extHub });
 
-  if (!browserOnly && cuaBridge.enabled) {
-    try {
-      const st = await cuaBridge.start();
-      log(`native desktop UIA worker ready (version=${st.version}, epoch=${st.driverEpoch})`);
-    } catch (err) {
-      log(`native desktop UIA startup failed: ${err.code || 'err'} - ${err.message}`);
-      await cuaBridge.stop().catch(() => {});
-      cdpBridge.closeAll();
-      extHub.closeAll();
-      process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
+  if (!browserOnly) {
+    if (cuaBridge.enabled) {
+      try {
+        const st = await cuaBridge.start();
+        log(`native desktop worker ready (version=${st.version}, epoch=${st.driverEpoch})`);
+      } catch (err) {
+        log(`native desktop startup failed: ${err.code || 'err'} - ${err.message}`);
+        await cuaBridge.stop().catch(() => {});
+        cdpBridge.closeAll();
+        extHub.closeAll();
+        process.exit(err?.code === 'isolated_desktop' ? EXIT_CODES.ENV_BLOCKED : 1);
+      }
+    } else if (process.platform !== 'win32') {
+      const dh = cuaBridge.health();
+      log(`linux desktop channel disabled (reason=${dh.reason || 'disabled'}); browser ext & render-video remain active`);
     }
   }
 
@@ -1214,10 +1245,10 @@ async function main() {
     } catch {}
     // Grok #7: Remove extToken file on shutdown so no stale token lingers while port is unbound
     try {
-      if (fs.existsSync(extConfigFile)) {
-        const cur = JSON.parse(fs.readFileSync(extConfigFile, 'utf8'));
+      if (fs.existsSync(actualExtConfigFile)) {
+        const cur = JSON.parse(fs.readFileSync(actualExtConfigFile, 'utf8'));
         if (cur && cur.pid === process.pid && cur.extToken === extToken) {
-          fs.unlinkSync(extConfigFile);
+          fs.unlinkSync(actualExtConfigFile);
         }
       }
     } catch {}
@@ -1283,8 +1314,10 @@ async function main() {
       { retries: 5, hardenDir: true },
     );
     // Grok #8: Only harden config.local.json file ACL — NEVER strip inheritance on ext/ directory!
-    writeAtomicJsonStrict(
-      extConfigFile,
+    // On read-only global installs (EACCES/EROFS), gracefully degrade to runtimeDir/ext-config.local.json.
+    const extPub = publishExtConfigWithFallback(
+      actualExtConfigFile,
+      rt.dir,
       {
         pid: process.pid,
         port: actualPort,
@@ -1293,8 +1326,9 @@ async function main() {
         forbiddenHosts: getForbiddenUrlHosts(process.env),
         updatedAt: new Date().toISOString(),
       },
-      { retries: 5, hardenDir: false },
+      { writeFn: writeAtomicJsonStrict, logFn: log },
     );
+    actualExtConfigFile = extPub.path;
   } catch (err) {
     // Grok #5: Never stay up with stale/split-brain token file!
     log(`FATAL token publish failed: ${err.message}`);
@@ -1306,14 +1340,23 @@ async function main() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+  if (process.platform === 'win32') {
+    process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+  }
   process.on('unhandledRejection', (reason) => {
     log(`WARN unhandledRejection caught: ${reason?.stack || reason}`);
   });
 }
 
-const isEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isEntry) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+if (isMainEntry()) {
   main().catch((err) => {
     process.stderr.write(`uactd fatal: ${err?.stack || err}\n`);
     process.exit(1);
