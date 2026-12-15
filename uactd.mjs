@@ -10,6 +10,7 @@ import {
   DEFAULT_PORT,
   DEFAULT_TIMEOUT_MS,
   EXIT_CODES,
+  INTERNAL_ALLOWED_ROOT_SYM,
   MAX_BODY_BYTES,
   MAX_TIMEOUT_MS,
   MAX_WAIT_HUMAN_MS,
@@ -32,11 +33,66 @@ import {
 import { KeyedMutex, MutexError } from './lib/mutex.mjs';
 import { WinBridge, WinBridgeError } from './lib/win-bridge.mjs';
 import { LinuxBridge, LinuxBridgeError } from './lib/linux-bridge.mjs';
-import { CdpBridge, CdpError } from './lib/cdp-bridge.mjs';
+import { CdpBridge, CdpError, preValidateBrowserSteps } from './lib/cdp-bridge.mjs';
 import { AdbBridge, AdbError } from './lib/adb-bridge.mjs';
+import {
+  DEFAULT_OCR_MAX_BLOCKS,
+  DEFAULT_OCR_MIN_SCORE,
+  OcrBridge,
+  OcrError,
+  compileSafeQueryMatcher,
+} from './lib/ocr-bridge.mjs';
 import { attachUpgradeHandler } from './lib/ws-server.mjs';
 import { ExtHub } from './lib/ext-hub.mjs';
-import { ensureHud, pollHudSignal, probeHudSignal, removeHud } from './lib/hud-overlay.mjs';
+import { ensureHud, pollHudSignal, probeHudSignal, removeHud, setHudPillVisible } from './lib/hud-overlay.mjs';
+
+const VALID_DESKTOP_WIN_OPS = new Set([
+  'click',
+  'double_click',
+  'right_click',
+  'set_value',
+  'fill',
+  'type_text',
+  'type',
+  'press_key',
+  'key',
+  'hotkey',
+  'scroll',
+  'wait',
+  'launch',
+  'kill',
+]);
+const VALID_DESKTOP_LIN_OPS = new Set([...VALID_DESKTOP_WIN_OPS, 'shot']);
+const VALID_ANDROID_OPS = new Set([
+  'click',
+  'fill',
+  'set_value',
+  'type',
+  'type_text',
+  'key',
+  'press_key',
+  'scroll',
+  'drag',
+  'shot',
+  'launch',
+  'wait',
+]);
+
+export function cleanupStaleOcrTmpFiles(ocrTmpDir) {
+  if (!ocrTmpDir || typeof ocrTmpDir !== 'string') return 0;
+  let removed = 0;
+  try {
+    if (!fs.existsSync(ocrTmpDir)) return 0;
+    for (const name of fs.readdirSync(ocrTmpDir)) {
+      if (!/^ocr-tmp-[A-Za-z0-9-]+\.png$/.test(name)) continue;
+      try {
+        fs.unlinkSync(path.join(ocrTmpDir, name));
+        removed++;
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
 
 export function detectIntegrityLevel({ platform = process.platform, geteuid = process.geteuid } = {}) {
   if (platform !== 'win32') {
@@ -192,6 +248,7 @@ export function createGatewayServer({
   cuaBridge,
   cdpBridge,
   adbBridge = null,
+  ocrBridge = null,
   extHub = null,
   mutex = new KeyedMutex({ maxQueue: 16 }),
   auditFile = null,
@@ -270,6 +327,184 @@ export function createGatewayServer({
       },
     });
 
+  const ocrTmpDir = path.join(effectiveRuntimeDir, 'ocr-tmp');
+  const ensureOcrTmpDir = () => {
+    fs.mkdirSync(ocrTmpDir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(ocrTmpDir, 0o700); } catch {}
+    }
+    return ocrTmpDir;
+  };
+  const safeUnlinkTmp = async (filePath) => {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      if (process.platform === 'win32' && (err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES')) {
+        await new Promise((r) => setTimeout(r, 80));
+        try { fs.unlinkSync(filePath); } catch {}
+      }
+    }
+  };
+
+  // Sweep any leftover transient OCR screenshots from prior crashes
+  cleanupStaleOcrTmpFiles(ocrTmpDir);
+
+  const assertAgentInControlUnlocked = async (parsed) => {
+    if (!parsed || !isBrowserTargetKind(parsed.kind)) return;
+    if (getOwner(parsed.lockKey) !== 'user_in_control') {
+      const sess = cdpBridge?.sessions?.get(parsed.lockKey);
+      if (sess && !sess.closed) {
+        const probe = await pollHudSignal(sess, {
+          consume: true,
+          reattachOnMissing: false,
+          timeoutMs: 250,
+        }).catch(() => null);
+        if (probe?.signal?.action === 'takeover') {
+          tabOwnership.set(parsed.lockKey, 'user_in_control');
+        }
+      }
+    }
+    if (getOwner(parsed.lockKey) === 'user_in_control') {
+      throw new CdpError(
+        'user_in_control',
+        `Target ${parsed.raw} is currently under user control. Click [▶ 继续] in HUD or run "uact resume ${parsed.raw}" to resume automation.`,
+        { status: 409, retry: 'safe', details: { target: parsed.raw, owner: 'user_in_control' } },
+      );
+    }
+  };
+
+  const captureAndOcrUnlocked = async (parsed, opts, ctx) => {
+    if (!ocrBridge) {
+      throw new OcrError(
+        'ocr_unavailable',
+        'Local OCR bridge is not enabled on this gateway.',
+        { status: 503, retry: 'safe' },
+      );
+    }
+    const dir = ensureOcrTmpDir();
+    const tmpPath = path.join(dir, `ocr-tmp-${crypto.randomUUID()}.png`);
+    const liveSess = isBrowserTargetKind(parsed.kind) ? cdpBridge?.sessions?.get(parsed.lockKey) : null;
+    const shouldHideHud = Boolean(
+      liveSess && !liveSess.closed && (liveSess.hudEnabled || hudAutoTabs.has(parsed.lockKey)),
+    );
+    try {
+      let shotMeta = null;
+      if (shouldHideHud) {
+        await setHudPillVisible(liveSess, false, { timeoutMs: 300 }).catch(() => {});
+      }
+      try {
+        if (parsed.kind === 'adb') {
+          shotMeta = await adbBridge.shotUnlocked(parsed, tmpPath, ctx, { [INTERNAL_ALLOWED_ROOT_SYM]: dir });
+        } else if (isDesktopTargetKind(parsed.kind)) {
+          shotMeta = await cuaBridge.snapWindowUnlocked(
+            parsed,
+            {
+              noSnap: true,
+              maxElements: 1,
+              screenshotPath: tmpPath,
+              foreground: Boolean(opts.foreground),
+              [INTERNAL_ALLOWED_ROOT_SYM]: dir,
+            },
+            ctx,
+          );
+        } else {
+          shotMeta = await cdpBridge.snapUnlocked(
+            parsed,
+            {
+              noSnap: true,
+              screenshotPath: tmpPath,
+              [INTERNAL_ALLOWED_ROOT_SYM]: dir,
+            },
+            ctx,
+          );
+        }
+      } finally {
+        if (shouldHideHud) {
+          await setHudPillVisible(liveSess, true, { timeoutMs: 300 }).catch(() => {});
+        }
+      }
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(tmpPath, 0o600); } catch {}
+      }
+      const ocrResult = await ocrBridge.recognizeFile(tmpPath, {
+        query: opts.query ?? null,
+        exact: Boolean(opts.exact),
+        minScore: opts.minScore ?? DEFAULT_OCR_MIN_SCORE,
+        max: opts.max ?? DEFAULT_OCR_MAX_BLOCKS,
+        engine: opts.engine ?? null,
+        lang: opts.lang ?? null,
+        timeoutMs: Math.max(1000, ctx?.remainingMs?.() ?? DEFAULT_TIMEOUT_MS),
+        skipPathValidation: true,
+      });
+      return { ocrResult, shotMeta };
+    } finally {
+      await safeUnlinkTmp(tmpPath);
+    }
+  };
+
+  const resolveClickOcrCoords = async (parsed, block, ocrResult, shotMeta, ctx) => {
+    if (isBrowserTargetKind(parsed.kind)) {
+      let scaleX = 1;
+      let scaleY = 1;
+      let pageX = 0;
+      let pageY = 0;
+      if (typeof cdpBridge?.getViewportScaleUnlocked === 'function') {
+        const sc = await cdpBridge
+          .getViewportScaleUnlocked(parsed, ocrResult.imageWidth, ocrResult.imageHeight, ctx)
+          .catch(() => ({ scaleX: 1, scaleY: 1, pageX: 0, pageY: 0 }));
+        if (Number.isFinite(sc?.scaleX) && sc.scaleX > 0) scaleX = sc.scaleX;
+        if (Number.isFinite(sc?.scaleY) && sc.scaleY > 0) scaleY = sc.scaleY;
+        if (Number.isFinite(sc?.pageX)) pageX = sc.pageX;
+        if (Number.isFinite(sc?.pageY)) pageY = sc.pageY;
+      }
+      return {
+        x: Math.max(0, Math.round(block.cx / scaleX)),
+        y: Math.max(0, Math.round(block.cy / scaleY)),
+        pageX,
+        pageY,
+      };
+    }
+
+    if (isDesktopTargetKind(parsed.kind)) {
+      let offsetX = 0;
+      let offsetY = 0;
+      const isFullScreenShot =
+        Boolean(shotMeta?.isFullScreen) ||
+        shotMeta?.captureMethod === 'gnome-screenshot-fullscreen' ||
+        shotMeta?.captureMethod === 'grim-fullscreen' ||
+        shotMeta?.captureMethod === 'scrot-fullscreen';
+      if (!isFullScreenShot && typeof cuaBridge?.listWindowsUnlocked === 'function') {
+        const filter = parsed.pid ? { pid: parsed.pid } : {};
+        const wins = await cuaBridge.listWindowsUnlocked(filter, ctx).catch(() => []);
+        const widNorm = String(parsed.windowId).toLowerCase();
+        const match = Array.isArray(wins)
+          ? wins.find((w) => {
+              const cur = String(w?.windowId ?? '').toLowerCase();
+              if (cur === widNorm) return true;
+              if (/^0x/i.test(widNorm) && /^\d+$/.test(cur)) return Number.parseInt(widNorm, 16) === Number.parseInt(cur, 10);
+              if (/^\d+$/.test(widNorm) && /^0x/i.test(cur)) return Number.parseInt(widNorm, 10) === Number.parseInt(cur, 16);
+              return false;
+            })
+          : null;
+        if (match?.bounds && Number.isFinite(Number(match.bounds.x)) && Number.isFinite(Number(match.bounds.y))) {
+          offsetX = Number(match.bounds.x);
+          offsetY = Number(match.bounds.y);
+        }
+      }
+      return {
+        x: Math.round(offsetX + block.cx),
+        y: Math.round(offsetY + block.cy),
+      };
+    }
+
+    return {
+      x: Math.max(0, Math.round(block.cx)),
+      y: Math.max(0, Math.round(block.cy)),
+    };
+  };
+
   const server = http.createServer(async (req, res) => {
     const t0 = Date.now();
     let urlObj;
@@ -316,7 +551,7 @@ export function createGatewayServer({
     const handleErr = (err, auditMeta = null) => {
       let status = 500;
       if (typeof err?.status === 'number') status = err.status;
-      else if (err instanceof WinBridgeError || err instanceof LinuxBridgeError || err instanceof CdpError || err instanceof AdbError || err instanceof MutexError) status = err.status;
+      else if (err instanceof WinBridgeError || err instanceof LinuxBridgeError || err instanceof CdpError || err instanceof AdbError || err instanceof OcrError || err instanceof MutexError) status = err.status;
       const code = err?.code || 'internal_error';
       const defaultRetry = status >= 400 && status < 500 && status !== 409 && status !== 422 ? 'safe' : 'unsafe';
       const retry = err?.retry || defaultRetry;
@@ -356,6 +591,9 @@ export function createGatewayServer({
         const adbHealth = adbBridge
           ? await adbBridge.healthAsync()
           : { enabled: false, available: false, status: 'disabled', reason: 'not_configured', devices: { online: 0, unavailable: 0 } };
+        const ocrHealth = ocrBridge
+          ? await ocrBridge.healthAsync()
+          : { available: false, engines: [], defaultEngine: null };
         return sendJson(res, 200, {
           ok: true,
           pid: process.pid,
@@ -370,6 +608,7 @@ export function createGatewayServer({
           desktop: cuaBridge ? cuaBridge.health() : { enabled: false, status: 'disabled' },
           cdp: cdpBridge ? cdpBridge.stats() : { activeSockets: 0, cachedSnapshots: 0 },
           adb: adbHealth,
+          ocr: ocrHealth,
           ext: extWithAliases,
           ownership: { userInControlCount: tabOwnership.size },
           mutex: mutex.stats(),
@@ -972,6 +1211,151 @@ export function createGatewayServer({
         }
       }
 
+      // POST /ocr
+      if (req.method === 'POST' && pathname === '/ocr') {
+        const body = await readJsonBody(req);
+        if (!ocrBridge) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: {
+              code: 'ocr_unavailable',
+              retry: 'safe',
+              message: 'No local OCR engine available. Install RapidOCR (pip install rapidocr-onnxruntime) or Tesseract (apt/brew install tesseract-ocr).',
+            },
+          });
+        }
+
+        const rawImagePath =
+          typeof body.imagePath === 'string' && body.imagePath.trim()
+            ? body.imagePath.trim()
+            : (typeof body.file === 'string' && body.file.trim() ? body.file.trim() : '');
+        const hasTarget = typeof body.target === 'string' && body.target.trim().length > 0;
+
+        if (!hasTarget && !rawImagePath) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: 'invalid_args',
+              retry: 'safe',
+              message: '/ocr requires either target (ext:/cdp:/win:/lin:/adb:) or imagePath',
+            },
+          });
+        }
+
+        const reqTimeout = Math.min(
+          MAX_TIMEOUT_MS,
+          Math.max(1000, Number.isInteger(body.timeoutMs) ? body.timeoutMs : DEFAULT_TIMEOUT_MS),
+        );
+        const deadlineMs = Date.now() + reqTimeout;
+
+        // Direct local image file mode (never deletes user-provided file; validates path strictly)
+        if (!hasTarget && rawImagePath) {
+          try {
+            const result = await ocrBridge.recognizeFile(rawImagePath, {
+              query: body.query ?? null,
+              exact: Boolean(body.exact),
+              minScore: body.minScore ?? DEFAULT_OCR_MIN_SCORE,
+              max: body.max ?? DEFAULT_OCR_MAX_BLOCKS,
+              engine: body.engine ?? null,
+              lang: body.lang ?? null,
+              timeoutMs: reqTimeout,
+            });
+            appendAudit(auditFile, {
+              ts: new Date().toISOString(),
+              route: '/ocr',
+              target: 'local_file',
+              engine: result.engine || null,
+              blocks: Array.isArray(result.blocks) ? result.blocks.length : 0,
+              durationMs: Date.now() - t0,
+              ok: true,
+              errorCode: null,
+            });
+            return sendJson(res, 200, result);
+          } catch (err) {
+            appendAudit(auditFile, {
+              ts: new Date().toISOString(),
+              route: '/ocr',
+              target: 'local_file',
+              engine: typeof body.engine === 'string' ? body.engine : null,
+              blocks: 0,
+              durationMs: Date.now() - t0,
+              ok: false,
+              errorCode: err?.code || 'internal_error',
+            });
+            return handleErr(err, null);
+          }
+        }
+
+        const parsed = parseTarget(body.target);
+        const isDesktop = parsed.ok && isDesktopTargetKind(parsed.kind);
+        const isDesktopLaunch = parsed.ok && (parsed.kind === 'win_launch' || parsed.kind === 'lin_launch');
+        if (!parsed.ok || isDesktopLaunch) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: 'invalid_target',
+              retry: 'safe',
+              message: '/ocr requires win:<pid>:<window_id>, lin:<wid>, ext:<instanceId>:<tabId>, cdp:<port>:<targetId>, or adb:<serial>',
+            },
+          });
+        }
+        if (isDesktop) {
+          if (!cuaBridge) {
+            return sendJson(res, 503, { ok: false, error: { code: 'desktop_disabled', retry: 'safe', message: 'Desktop bridge is disabled' } });
+          }
+          const bridgePlatform = cuaBridge.health?.()?.platform;
+          if (bridgePlatform === 'linux' && parsed.kind === 'win') {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: `Target ${parsed.raw} is Windows-only; use lin:<wid> on Linux` } });
+          }
+          if (bridgePlatform === 'win32' && parsed.kind === 'lin') {
+            return sendJson(res, 400, { ok: false, error: { code: 'invalid_target', retry: 'safe', message: `Target ${parsed.raw} is Linux-only; use win:<pid>:<wid> on Windows` } });
+          }
+        }
+        if (parsed.kind === 'cdp') {
+          const portCheck = isCdpPortAllowed(parsed.port, env);
+          if (!portCheck.allowed) {
+            return sendJson(res, 403, { ok: false, error: { code: portCheck.code, retry: 'safe', message: portCheck.message } });
+          }
+        }
+        if (parsed.kind === 'adb' && !adbBridge) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: { code: 'adb_disabled', retry: 'safe', message: 'Android ADB channel is not enabled' },
+          });
+        }
+
+        try {
+          const { ocrResult } = await mutex.run(
+            parsed.lockKey,
+            async (ctx) => captureAndOcrUnlocked(parsed, body, ctx),
+            { deadlineMs },
+          );
+          appendAudit(auditFile, {
+            ts: new Date().toISOString(),
+            route: '/ocr',
+            target: parsed.raw,
+            engine: ocrResult.engine || null,
+            blocks: Array.isArray(ocrResult.blocks) ? ocrResult.blocks.length : 0,
+            durationMs: Date.now() - t0,
+            ok: true,
+            errorCode: null,
+          });
+          return sendJson(res, 200, { target: parsed.raw, ...ocrResult });
+        } catch (err) {
+          appendAudit(auditFile, {
+            ts: new Date().toISOString(),
+            route: '/ocr',
+            target: parsed.raw,
+            engine: typeof body.engine === 'string' ? body.engine : null,
+            blocks: 0,
+            durationMs: Date.now() - t0,
+            ok: false,
+            errorCode: err?.code || 'internal_error',
+          });
+          return handleErr(err, null);
+        }
+      }
+
       // POST /snap | /act | /eval | /upload
       if (req.method === 'POST' && ['/snap', '/act', '/eval', '/upload'].includes(pathname)) {
         const body = await readJsonBody(req);
@@ -1106,6 +1490,348 @@ export function createGatewayServer({
                   : cdpBridge.snapUnlocked(parsed, body, ctx);
               }
               if (pathname === '/act') {
+                const rawSteps = Array.isArray(body.steps) ? body.steps : [];
+                const hasClickOcr = rawSteps.some((s) => s && typeof s === 'object' && s.op === 'click_ocr');
+
+                if (hasClickOcr) {
+                  if (isDesktopLaunch) {
+                    throw new OcrError('invalid_target', 'click_ocr requires an active window, browser tab, or Android device target', {
+                      status: 400,
+                      retry: 'safe',
+                    });
+                  }
+                  if (!ocrBridge) {
+                    throw new OcrError(
+                      'ocr_unavailable',
+                      'No local OCR engine available. Install RapidOCR (pip install rapidocr-onnxruntime) or Tesseract (apt/brew install tesseract-ocr).',
+                      { status: 503, retry: 'safe' },
+                    );
+                  }
+
+                  const resolvedSteps = (parsed.kind === 'adb' || isBrowser) ? resolveFromEnvSteps(rawSteps) : rawSteps;
+
+                  // Upfront validation for EVERY step (both click_ocr and non-click_ocr) before executing step 0
+                  for (let si = 0; si < resolvedSteps.length; si++) {
+                    const st = resolvedSteps[si];
+                    if (!st || typeof st.op !== 'string') {
+                      throw new OcrError('invalid_args', `Step ${si} missing op`, { status: 400, retry: 'safe' });
+                    }
+                    if (st.op === 'click_ocr') {
+                      if (typeof st.text !== 'string' || !st.text.trim()) {
+                        throw new OcrError('invalid_args', `Step ${si} click_ocr requires non-empty string "text"`, {
+                          status: 400,
+                          retry: 'safe',
+                        });
+                      }
+                      if (st.index !== undefined && (!Number.isInteger(st.index) || st.index < 0)) {
+                        throw new OcrError('invalid_args', `Step ${si} click_ocr "index" must be a non-negative integer`, {
+                          status: 400,
+                          retry: 'safe',
+                        });
+                      }
+                      if (st.minScore !== undefined && (!Number.isFinite(Number(st.minScore)) || Number(st.minScore) < 0 || Number(st.minScore) > 1)) {
+                        throw new OcrError('invalid_args', `Step ${si} click_ocr "minScore" must be a number in [0, 1]`, {
+                          status: 400,
+                          retry: 'safe',
+                        });
+                      }
+                      compileSafeQueryMatcher(st.text, { exact: Boolean(st.exact) });
+                      continue;
+                    }
+                    if (isBrowser) {
+                      try {
+                        preValidateBrowserSteps([st], env);
+                      } catch (valErr) {
+                        const msg = String(valErr?.message || 'Invalid browser step')
+                          .replace(/\bStep 0\b/g, `Step ${si}`)
+                          .replace(/\bat step 0\b/g, `at step ${si}`);
+                        throw new CdpError(valErr?.code || 'invalid_args', msg, {
+                          status: valErr?.status || 400,
+                          retry: 'safe',
+                        });
+                      }
+                    } else if (parsed.kind === 'adb') {
+                      if (!VALID_ANDROID_OPS.has(st.op)) {
+                        throw new AdbError('invalid_args', `Unsupported Android op "${st.op}" at step ${si}`, {
+                          status: 400,
+                          retry: 'safe',
+                        });
+                      }
+                    } else if (isDesktop) {
+                      const validOps = parsed.kind === 'lin' ? VALID_DESKTOP_LIN_OPS : VALID_DESKTOP_WIN_OPS;
+                      if (!validOps.has(st.op)) {
+                        throw new OcrError('invalid_args', `Unsupported desktop op "${st.op}" at step ${si}`, {
+                          status: 400,
+                          retry: 'safe',
+                        });
+                      }
+                    }
+                  }
+
+                  if (isBrowser && Boolean(body.activate) && parsed.kind === 'ext' && extHub) {
+                    await extHub.bringToFront(
+                      parsed.instanceId,
+                      parsed.tabId,
+                      Math.min(3000, Math.max(1000, ctx.remainingMs())),
+                    ).catch(() => null);
+                    await new Promise((r) => setTimeout(r, 250));
+                  }
+
+                  const keepHud = isBrowser ? hudAutoTabs.has(parsed.lockKey) : false;
+                  const buildChannelActBody = (sliceSteps) => {
+                    if (isBrowser) {
+                      return {
+                        ...body,
+                        steps: sliceSteps,
+                        observe: false,
+                        hud: Boolean(body.hud) || keepHud,
+                        keepHud,
+                        checkTakeover: async () => getOwner(parsed.lockKey) === 'user_in_control',
+                        onHudTakeover: () => tabOwnership.set(parsed.lockKey, 'user_in_control'),
+                      };
+                    }
+                    return { ...body, steps: sliceSteps, observe: false };
+                  };
+
+                  const dispatchChannelSteps = async (sliceSteps) => {
+                    const actPayload = buildChannelActBody(sliceSteps);
+                    if (parsed.kind === 'adb') return adbBridge.actUnlocked(parsed, actPayload, ctx);
+                    if (isBrowser) return cdpBridge.actUnlocked(parsed, actPayload, ctx);
+                    return cuaBridge.actUnlocked(parsed, actPayload, ctx);
+                  };
+
+                  const mergedResults = [];
+                  const allSpawnedTabs = [];
+                  const seenSpawnedTargets = new Set();
+                  const mergeSpawnedTabs = (tabs) => {
+                    if (!Array.isArray(tabs)) return;
+                    for (const t of tabs) {
+                      const key = t?.target || JSON.stringify(t);
+                      if (!seenSpawnedTargets.has(key)) {
+                        seenSpawnedTargets.add(key);
+                        allSpawnedTabs.push(t);
+                      }
+                    }
+                  };
+                  const shiftFailureResponse = (subRes, offset) => {
+                    const shifted = { ...subRes, completedSteps, results: mergedResults };
+                    if (Number.isInteger(subRes?.failedAt)) {
+                      shifted.failedAt = offset + subRes.failedAt;
+                    }
+                    if (subRes?.failedStep && typeof subRes.failedStep === 'object') {
+                      shifted.failedStep = {
+                        ...subRes.failedStep,
+                        ...(Number.isInteger(subRes.failedStep.index) ? { index: offset + subRes.failedStep.index } : {}),
+                      };
+                    }
+                    if (subRes?.error?.details?.failedStep && typeof subRes.error.details.failedStep === 'object') {
+                      shifted.error = {
+                        ...subRes.error,
+                        details: {
+                          ...subRes.error.details,
+                          failedStep: {
+                            ...subRes.error.details.failedStep,
+                            ...(Number.isInteger(subRes.error.details.failedStep.index)
+                              ? { index: offset + subRes.error.details.failedStep.index }
+                              : {}),
+                          },
+                        },
+                      };
+                    }
+                    if (allSpawnedTabs.length > 0) shifted.spawnedTabs = allSpawnedTabs;
+                    return shifted;
+                  };
+
+                  let completedSteps = 0;
+                  let idxCursor = 0;
+
+                  while (idxCursor < resolvedSteps.length) {
+                    if (resolvedSteps[idxCursor]?.op !== 'click_ocr') {
+                      const batchStart = idxCursor;
+                      while (idxCursor < resolvedSteps.length && resolvedSteps[idxCursor]?.op !== 'click_ocr') {
+                        idxCursor++;
+                      }
+                      await assertAgentInControlUnlocked(parsed);
+                      const slice = resolvedSteps.slice(batchStart, idxCursor);
+                      let subRes;
+                      try {
+                        subRes = await dispatchChannelSteps(slice);
+                      } catch (sliceErr) {
+                        if (sliceErr?.details?.failedStep && Number.isInteger(sliceErr.details.failedStep.index)) {
+                          sliceErr.details = {
+                            ...sliceErr.details,
+                            failedStep: {
+                              ...sliceErr.details.failedStep,
+                              index: batchStart + sliceErr.details.failedStep.index,
+                            },
+                          };
+                        }
+                        throw sliceErr;
+                      }
+                      mergeSpawnedTabs(subRes?.spawnedTabs);
+                      if (Array.isArray(subRes?.results)) {
+                        for (let rIdx = 0; rIdx < subRes.results.length; rIdx++) {
+                          mergedResults.push({ ...subRes.results[rIdx], index: batchStart + rIdx });
+                        }
+                      }
+                      completedSteps += Number(subRes?.completedSteps ?? (subRes?.ok === false ? 0 : slice.length));
+                      if (subRes?.ok === false) {
+                        return shiftFailureResponse(subRes, batchStart);
+                      }
+                      if (subRes?.pendingDialog) {
+                        return {
+                          ...subRes,
+                          completedSteps,
+                          stoppedAt: batchStart + Number(subRes.stoppedAt ?? 0),
+                          results: mergedResults,
+                          ...(allSpawnedTabs.length > 0 ? { spawnedTabs: allSpawnedTabs } : {}),
+                        };
+                      }
+                      continue;
+                    }
+
+                    const stepIndex = idxCursor;
+                    const step = resolvedSteps[stepIndex];
+                    idxCursor++;
+
+                    // Takeover check BEFORE screenshot + OCR
+                    await assertAgentInControlUnlocked(parsed);
+
+                    const { ocrResult, shotMeta } = await captureAndOcrUnlocked(
+                      parsed,
+                      {
+                        query: step.text,
+                        exact: Boolean(step.exact),
+                        minScore: step.minScore !== undefined ? Number(step.minScore) : DEFAULT_OCR_MIN_SCORE,
+                        max: 1000,
+                        engine: step.engine ?? body.engine ?? null,
+                        lang: step.lang ?? body.lang ?? null,
+                        foreground: Boolean(step.foreground ?? body.foreground),
+                      },
+                      ctx,
+                    );
+
+                    // Takeover check AFTER OCR wait and BEFORE emitting click
+                    await assertAgentInControlUnlocked(parsed);
+
+                    const pickIndex = Number.isInteger(step.index) ? step.index : 0;
+                    const hit = ocrResult.blocks[pickIndex];
+                    if (!hit) {
+                      throw new OcrError(
+                        'ocr_text_not_found',
+                        `OCR text ${JSON.stringify(step.text)} (index=${pickIndex}) not found on ${parsed.raw} (matched=${ocrResult.blocks.length}, totalBlocks=${ocrResult.totalBlocks}, engine=${ocrResult.engine})`,
+                        {
+                          status: 404,
+                          retry: 'safe',
+                          details: {
+                            failedStep: { index: stepIndex, op: 'click_ocr' },
+                            index: pickIndex,
+                            matchedCount: ocrResult.blocks.length,
+                            totalBlocks: ocrResult.totalBlocks,
+                            engine: ocrResult.engine,
+                          },
+                        },
+                      );
+                    }
+
+                    const pt = await resolveClickOcrCoords(parsed, hit, ocrResult, shotMeta, ctx);
+                    // Final ownership re-check right before dispatching click
+                    await assertAgentInControlUnlocked(parsed);
+
+                    const clickStep = {
+                      op: 'click',
+                      x: pt.x,
+                      y: pt.y,
+                      ...(isBrowser ? { hitTest: step.hitTest !== false, pageX: pt.pageX ?? 0, pageY: pt.pageY ?? 0 } : {}),
+                      ...(step.button ? { button: step.button } : {}),
+                      ...(Number.isInteger(step.clickCount) ? { clickCount: step.clickCount } : {}),
+                      ...(Number.isFinite(step.holdMs) ? { holdMs: step.holdMs } : {}),
+                    };
+
+                    let subRes;
+                    try {
+                      subRes = await dispatchChannelSteps([clickStep]);
+                    } catch (clickErr) {
+                      if (clickErr && typeof clickErr === 'object') {
+                        clickErr.details = {
+                          ...(clickErr.details || {}),
+                          failedStep: { index: stepIndex, op: 'click_ocr' },
+                        };
+                      }
+                      throw clickErr;
+                    }
+                    mergeSpawnedTabs(subRes?.spawnedTabs);
+                    if (subRes?.ok === false) {
+                      return shiftFailureResponse(subRes, stepIndex);
+                    }
+                    const clickOut = Array.isArray(subRes?.results) && subRes.results[0] ? subRes.results[0] : {};
+                    if (subRes?.pendingDialog) {
+                      if (subRes.delivered) completedSteps += 1;
+                      mergedResults.push({
+                        index: stepIndex,
+                        op: 'click_ocr',
+                        ok: true,
+                        delivered: subRes.delivered,
+                        engine: ocrResult.engine,
+                        matchedText: hit.text,
+                        confidence: hit.confidence,
+                        box: hit.box,
+                        x: pt.x,
+                        y: pt.y,
+                        pendingDialog: subRes.pendingDialog,
+                      });
+                      return {
+                        ...subRes,
+                        completedSteps,
+                        stoppedAt: stepIndex,
+                        results: mergedResults,
+                        ...(allSpawnedTabs.length > 0 ? { spawnedTabs: allSpawnedTabs } : {}),
+                      };
+                    }
+
+                    completedSteps += 1;
+                    mergedResults.push({
+                      index: stepIndex,
+                      op: 'click_ocr',
+                      ok: true,
+                      engine: ocrResult.engine,
+                      matchedText: hit.text,
+                      confidence: hit.confidence,
+                      box: hit.box,
+                      x: pt.x,
+                      y: pt.y,
+                      ...(clickOut.human !== undefined ? { human: clickOut.human } : {}),
+                      ...(clickOut.hitTest ? { hitTest: clickOut.hitTest } : {}),
+                      ...(clickOut.method ? { method: clickOut.method } : {}),
+                      ...(clickOut.backend ? { backend: clickOut.backend } : {}),
+                      ...(clickOut.strategy ? { strategy: clickOut.strategy } : {}),
+                      ...(clickOut.warning ? { warning: clickOut.warning } : {}),
+                    });
+                  }
+
+                  let observe = null;
+                  if (body.observe) {
+                    if (parsed.kind === 'adb') {
+                      const sn = await adbBridge.snapUnlocked(parsed, { since: 'latest' }, ctx);
+                      observe = sn?.text ?? null;
+                    } else if (isDesktop) {
+                      const sn = await cuaBridge.snapWindowUnlocked(parsed, { since: 'latest' }, ctx);
+                      observe = sn?.text ?? null;
+                    } else {
+                      const sn = await cdpBridge.snapUnlocked(parsed, { since: 'latest' }, ctx);
+                      observe = sn?.text ?? null;
+                    }
+                  }
+                  return {
+                    ok: true,
+                    target: parsed.raw,
+                    completedSteps,
+                    results: mergedResults,
+                    ...(allSpawnedTabs.length > 0 ? { spawnedTabs: allSpawnedTabs } : {}),
+                    ...(observe !== null ? { observe } : {}),
+                  };
+                }
+
                 if (parsed.kind === 'adb') {
                   const resolvedSteps = resolveFromEnvSteps(body.steps);
                   return adbBridge.actUnlocked(parsed, { ...body, steps: resolvedSteps }, ctx);
@@ -1294,6 +2020,7 @@ async function main() {
   let actualExtConfigFile = getExtConfigPath(process.env);
   fs.mkdirSync(rt.dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
   hardenPathBestEffort(rt.dir, { isDir: true, spawnSync: cp.spawnSync });
+  cleanupStaleOcrTmpFiles(path.join(rt.dir, 'ocr-tmp'));
 
   const log = (msg) => {
     const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -1312,6 +2039,7 @@ async function main() {
     ? new WinBridge({ env: process.env, enabled: !browserOnly })
     : new LinuxBridge({ env: process.env, enabled: !browserOnly });
   const adbBridge = new AdbBridge({ env: process.env, enabled: true });
+  const ocrBridge = new OcrBridge({ env: process.env, runtimeDir: rt.dir });
   const token = crypto.randomBytes(32).toString('hex');
   const extToken = crypto.randomBytes(32).toString('hex');
   const extHub = new ExtHub({ extToken, env: process.env });
@@ -1368,6 +2096,7 @@ async function main() {
     }, 6000);
     forceExitTimer.unref?.();
     cleanupTokenFiles();
+    cleanupStaleOcrTmpFiles(path.join(rt.dir, 'ocr-tmp'));
     // B1: Close active CDP / Extension WebSocket connections BEFORE server.close() so upgraded sockets never hang shutdown!
     cdpBridge.closeAll();
     extHub.closeAll();
@@ -1388,8 +2117,10 @@ async function main() {
     cuaBridge,
     cdpBridge,
     adbBridge,
+    ocrBridge,
     extHub,
     auditFile: rt.auditFile,
+    runtimeDir: rt.dir,
     integrityLevel,
     onShutdownRequest: () => shutdown('POST /shutdown'),
   });

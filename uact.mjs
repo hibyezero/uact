@@ -270,6 +270,7 @@ const BOOLEAN_FLAGS = new Set([
   'force',
   'auto-front-on-block',
   'no-auto-front',
+  'exact',
   'help',
 ]);
 
@@ -289,6 +290,7 @@ const ALLOWED_FLAGS_BY_CMD = {
   verify: new Set(['checks-json', 'checks-file', 'stdin', 'stable-samples', 'timeout', 'json']),
   snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
   shot: new Set(['foreground', 'session', 'timeout', 'json']),
+  ocr: new Set(['query', 'exact', 'engine', 'lang', 'min-score', 'max', 'foreground', 'file', 'timeout', 'json']),
   act: new Set(['steps', 'steps-file', 'stdin', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
   click: new Set(['selector', 'x', 'y', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
   fill: new Set(['selector', 'from-env', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
@@ -590,6 +592,7 @@ Usage (recommended: uact ... or node uact.mjs ...):
   uact verify <extTarget|cdpTarget> (--checks-json '<json>' | --checks-file <path> | --stdin) [--stable-samples <n>] [--timeout <ms>] [--json]
   uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--json]
   uact shot <target> [outPath] [--json]
+  uact ocr <target|imagePath> [--query <pat>] [--exact] [--engine auto|rapidocr|winrt|tesseract] [--lang <lang>] [--min-score <n>] [--max <n>] [--foreground] [--json]
   uact key|press <target> <key> [--human] [--observe] [--json]
   uact hotkey <target> <Control+a|...> [--human] [--observe] [--json]
   uact scroll <target> [deltaY] [--delta-x <n>] [--delta-y <n>] [--direction <up|down|left|right>] [--ref <ref>] [--duration <ms>] [--human] [--observe] [--json]
@@ -633,6 +636,7 @@ const SUBCMD_HELP = {
 
 Browser (ext:/cdp:) step ops:
   click:     {"op":"click","ref":"<ref>"} | {"op":"click","selector":"<css>"} | {"op":"click","x":120,"y":80}
+  click_ocr: {"op":"click_ocr","text":"提交","index":0,"exact":false,"minScore":0.5} (all channels: ext:/cdp:/win:/lin:/adb:)
   drag:      {"op":"drag","ref":"<ref>","toRef":"<ref>"} | {"op":"drag","ref":"<ref>","dx":180,"dy":0} | {"op":"drag","x1":100,"y1":200,"x2":320,"y2":200}
   fill:      {"op":"fill","ref":"<ref>","value":"..."} | {"op":"fill","ref":"<ref>","fromEnv":"MY_SECRET"} (secret injected locally without echoing value)
   type:      {"op":"type","text":"..."} | {"op":"type","fromEnv":"MY_SECRET"}
@@ -647,10 +651,10 @@ Browser (ext:/cdp:) step ops:
   wait_gone: {"op":"wait_gone","text":"Uploading","timeoutMs":10000}
 
 Desktop (win: / lin:) step ops:
-  click | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill (lin: also supports shot)
+  click | click_ocr | double_click | right_click | set_value | type_text | press_key | hotkey | scroll | launch | kill (lin: also supports shot)
 
 Android (adb:) step ops:
-  click | fill | type | key | press_key | scroll | drag | shot | launch | wait
+  click | click_ocr | fill | type | key | press_key | scroll | drag | shot | launch | wait
 Tip: Pass --activate on anti-bot pages with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier mouse paths.
 Tip: On PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
 `,
@@ -674,6 +678,16 @@ Note: Use --forms to keep ONLY interactive form controls/labels (huge token save
 `,
   shot: `Usage: uact shot <target> [outPath] [--foreground] [--timeout <n>] [--json]
 Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:/lin:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png). For occluded GPU/Electron windows, pass --foreground.
+`,
+  ocr: `Usage: uact ocr <target|imagePath> [--query <pat>] [--exact] [--engine auto|rapidocr|winrt|tesseract] [--lang <lang>] [--min-score <n>] [--max <n>] [--foreground] [--file <path>] [--timeout <n>] [--json]
+
+Zero-bundled local OCR across all channels (ext:/cdp:/win:/lin:/adb:) or an existing local image file.
+Auto-probed engine fallback: rapidocr (Python rapidocr-onnxruntime) -> winrt (Windows 10/11 built-in) -> tesseract.
+Examples:
+  uact ocr ext:abc123:42 --query "Submit|Confirm" --min-score 0.5
+  uact ocr win:1234:567890 --foreground --engine winrt --json
+  uact ocr adb:emulator-5554 --max 30
+  uact ocr ./screen.png --engine rapidocr
 `,
   key: `Usage: uact key <target> <key> [--human] [--foreground] [--observe] [--json] (alias: press)
 Example: uact key ext:abc:123 Enter
@@ -821,7 +835,10 @@ async function main() {
         const adbStr = d.adb?.enabled
           ? `ready(${d.adb?.devices?.online ?? 0})`
           : (d.adb?.available ? `no_devices(0)` : (d.adb?.reason || 'disabled'));
-        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} adb=${adbStr} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
+        const ocrStr = d.ocr?.available
+          ? `${d.ocr.defaultEngine || d.ocr.engines?.[0] || 'ready'}(${(d.ocr.engines || []).join(',')})`
+          : 'unavailable';
+        return `OK pid=${d.pid} port=${d.port} uptime=${d.uptimeMs}ms integrity=${d.integrityLevel} desktop=${dt?.status}(${dt?.reason || dt?.version || '?'},epoch=${dt?.driverEpoch}) ext=${d.ext?.connected ? `connected(${d.ext.instanceCount})${instTags}` : 'disconnected'} adb=${adbStr} ocr=${ocrStr} cdpSockets=${d.cdp?.activeSockets} snaps=${d.cdp?.cachedSnapshots}${d.integrityWarning ? `\nWARN: ${d.integrityWarning}` : ''}`;
       },
     });
     return;
@@ -1050,6 +1067,56 @@ async function main() {
     printOutput(res.data, {
       asJson,
       formatter: (d) => `SHOT saved=${d.screenshotPath || outPath} bytes=${d.screenshotBytes ?? '?'}`,
+    });
+    return;
+  }
+
+  if (cmd === 'ocr') {
+    const targetOrFile = pos[0] || '';
+    const explicitFile = flags.file ? String(flags.file) : '';
+    if (!targetOrFile && !explicitFile) {
+      return failAndExit({
+        ok: false,
+        error: { code: 'invalid_args', message: 'Usage: uact ocr <target|imagePath> [--query <pat>] [--engine auto|rapidocr|winrt|tesseract] [--min-score <n>] [--max <n>] [--foreground] [--json]' },
+      }, 400, asJson);
+    }
+    const isTargetPrefix = /^(ext|cdp|win|lin|adb):/.test(targetOrFile);
+    const body = {};
+    if (explicitFile) {
+      body.imagePath = path.resolve(explicitFile);
+    } else if (isTargetPrefix) {
+      body.target = targetOrFile;
+    } else {
+      body.imagePath = path.resolve(targetOrFile);
+    }
+    if (flags.query !== undefined) body.query = String(flags.query);
+    if (flags.exact) body.exact = true;
+    if (flags.engine !== undefined) body.engine = String(flags.engine);
+    if (flags.lang !== undefined) body.lang = String(flags.lang);
+    if (flags['min-score'] !== undefined) {
+      const n = Number(flags['min-score']);
+      if (!Number.isFinite(n) || n < 0 || n > 1) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: '--min-score must be a number between 0 and 1' } }, 400, asJson);
+      }
+      body.minScore = n;
+    }
+    if (flags.max !== undefined) {
+      const n = Number.parseInt(String(flags.max), 10);
+      if (!Number.isInteger(n) || n <= 0) {
+        return failAndExit({ ok: false, error: { code: 'invalid_args', message: '--max must be a positive integer' } }, 400, asJson);
+      }
+      body.max = n;
+    }
+    if (flags.foreground) body.foreground = true;
+    if (flags.timeout !== undefined) {
+      const n = Number.parseInt(String(flags.timeout), 10);
+      if (Number.isInteger(n) && n > 0) body.timeoutMs = n;
+    }
+    const res = await apiCall('POST', '/ocr', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
+    if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    printOutput(res.data, {
+      asJson,
+      formatter: (d) => d.text || `ocr_engine=${d.engine || '?'} blocks=${Array.isArray(d.blocks) ? d.blocks.length : 0}/${d.totalBlocks ?? 0}`,
     });
     return;
   }
