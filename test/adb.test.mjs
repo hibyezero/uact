@@ -257,8 +257,9 @@ test('ADB input escaping, package launch whitelist, keycode & screenshot guards 
     () => bridge.shotUnlocked(parseTarget('adb:emulator-5554'), path.join(os.tmpdir(), 'bad.jpg')),
     (e) => e instanceof AdbError && e.code === 'invalid_args',
   );
+  const forbiddenShotPath = process.platform === 'win32' ? 'C:\\Windows\\System32\\evil.png' : '/etc/evil.png';
   await assert.rejects(
-    () => bridge.shotUnlocked(parseTarget('adb:emulator-5554'), 'C:\\Windows\\System32\\evil.png'),
+    () => bridge.shotUnlocked(parseTarget('adb:emulator-5554'), forbiddenShotPath),
     (e) => e instanceof AdbError && e.code === 'screenshot_path_forbidden',
   );
 });
