@@ -1,6 +1,6 @@
 {
   "name": "uact",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "description": "CLI and stdio MCP for authorized Chrome/Edge tabs. Collect lists by default and opt into browser actions, forms, uploads and reusable workflows.",
   "type": "module",
   "license": "MIT",

@@ -1,4 +1,4 @@
-# uact 2.11 首次使用
+# uact 2.11.1 首次使用
 
 在 `uact.mjs` 所在目录打开终端。准备好 Node.js、原生 Chrome 和可信的 uact 本地副本。以下命令都用同一个入口。已安装 `uact` 命令时，可将 `node uact.mjs` 换成 `uact`。
 

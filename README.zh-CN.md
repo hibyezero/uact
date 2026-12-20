@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/hibyezero/uact/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/version-2.11.0-0ea5e9.svg" alt="v2.11.0" />
+  <img src="https://img.shields.io/badge/version-2.11.1-0ea5e9.svg" alt="v2.11.1" />
   <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node >= 20" />
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/external%20binaries-0-brightgreen.svg" alt="Zero External Binaries" />

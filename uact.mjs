@@ -655,7 +655,7 @@ export function resolveStepsFromEnv(steps, env = process.env) {
 }
 
 function usage() {
-  return `uact v2.11.0 — Chrome/Edge automation on authorized tabs · optional desktop, Android and OCR
+  return `uact v2.11.1 — Chrome/Edge automation on authorized tabs · optional desktop, Android and OCR
 Usage (recommended: uact ... or node uact.mjs ...):
   uact setup [--desktop] [--instance <alias|id>] [--workspace <recipeDir>] [--browser [--upload-dir <dir>]] [--json]
   uact doctor [--instance <alias|id>] [--workspace <recipeDir>] [--browser [--upload-dir <dir>]] [--json]

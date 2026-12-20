@@ -3,7 +3,7 @@ name: uact-browser-desktop
 description: "Use uact for authorized Chrome/Edge tabs, list collection and reusable workflows. Choose CLI, default collection MCP or opt-in browser MCP."
 ---
 
-# uact v2.11.0 Agent Playbook
+# uact v2.11.1 Agent Playbook
 
 Use [setup and doctor](./SETUP.md) to check the connection. Verify the intended browser instance and workspace. Keep the native Chrome or Edge profile. Ask before changing client registration or enabling more tools.
 
