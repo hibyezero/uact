@@ -87,10 +87,10 @@ test('parseTarget handles adb:<serial> and blocks injection/malformed serials', 
   assert.equal(usb.serial, 'emulator-5554');
   assert.equal(usb.lockKey, 'adb:emulator-5554');
 
-  const wifi = parseTarget('adb:192.168.1.50:5555');
+  const wifi = parseTarget('adb:192.0.2.50:5555');
   assert.equal(wifi.ok, true);
   assert.equal(wifi.kind, 'adb');
-  assert.equal(wifi.serial, '192.168.1.50:5555');
+  assert.equal(wifi.serial, '192.0.2.50:5555');
 
   const mdns = parseTarget('adb:adb-1234._adb-tls-connect._tcp');
   assert.equal(mdns.ok, true);
@@ -116,7 +116,7 @@ test('parseAdbDevices classifies online devices and offline/unauthorized/no_perm
     '* daemon started successfully',
     'List of devices attached',
     'emulator-5554          device product:sdk_gphone64 model:Pixel_7_API_34 device:emu64a transport_id:1',
-    '192.168.1.88:5555      device product:panther model:Pixel_7 device:panther transport_id:4',
+    '192.0.2.88:5555      device product:panther model:Pixel_7 device:panther transport_id:4',
     'R58M40OFFLN            offline transport_id:2',
     'ZY2245UNAUTH           unauthorized usb:1-3 transport_id:3',
     'NOPERM99               no permissions (verify udev rules)',
@@ -129,7 +129,7 @@ test('parseAdbDevices classifies online devices and offline/unauthorized/no_perm
   assert.equal(parsed.online[0].model, 'Pixel_7_API_34');
   assert.equal(parsed.online[0].product, 'sdk_gphone64');
   assert.equal(parsed.online[0].transportId, 1);
-  assert.equal(parsed.online[1].target, 'adb:192.168.1.88:5555');
+  assert.equal(parsed.online[1].target, 'adb:192.0.2.88:5555');
   assert.equal(parsed.online[1].transportId, 4);
 
   assert.equal(parsed.unavailable.length, 3);

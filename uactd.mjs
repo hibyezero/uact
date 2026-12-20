@@ -254,6 +254,7 @@ export function createGatewayServer({
   auditFile = null,
   runtimeDir = null,
   integrityLevel = 'unknown',
+  instanceId = crypto.randomUUID(),
   allowedExtOrigins = new Set([PINNED_EXT_ORIGIN]),
   onShutdownRequest = null,
 } = {}) {
@@ -597,6 +598,7 @@ export function createGatewayServer({
         return sendJson(res, 200, {
           ok: true,
           pid: process.pid,
+          instanceId,
           port: expectedPort,
           uptimeMs: Date.now() - startedAt,
           integrityLevel,
@@ -1026,14 +1028,27 @@ export function createGatewayServer({
             }
 
             await ensureAttachedLight();
+            const pulseFocus = body.focusEmulation === true && method !== 'Emulation.setFocusEmulationEnabled';
+            const execCommand = async () => {
+              if (pulseFocus) {
+                await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, null, Math.min(2000, Math.max(500, ctx.remainingMs()))).catch(() => {});
+              }
+              try {
+                return await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, method, params, null, Math.max(1000, ctx.remainingMs()));
+              } finally {
+                if (pulseFocus) {
+                  await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }, null, 1500).catch(() => {});
+                }
+              }
+            };
             try {
-              return await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, method, params, null, Math.max(1000, ctx.remainingMs()));
+              return await execCommand();
             } catch (cmdErr) {
               const msg = cmdErr?.message || '';
               if (/not attached|debugger is not attached|no target with given id/i.test(msg)) {
                 extCdpReadyTabs.delete(parsed.lockKey);
                 await ensureAttachedLight();
-                return await extHub.sendCdpCommand(parsed.instanceId, parsed.tabId, method, params, null, Math.max(1000, ctx.remainingMs()));
+                return await execCommand();
               }
               throw cmdErr;
             }
@@ -1183,7 +1198,8 @@ export function createGatewayServer({
           typeof body.screenshotPath === 'string' && body.screenshotPath.trim()
             ? body.screenshotPath.trim()
             : (typeof body.outPath === 'string' && body.outPath.trim() ? body.outPath.trim() : '');
-        const outPath = rawShotPath || path.join(os.tmpdir(), `uact-shot-${Date.now()}.png`);
+        const defaultShotDir = os.tmpdir();
+        const outPath = rawShotPath || path.join(defaultShotDir, `uact-shot-${Date.now()}.png`);
         const reqTimeout = Math.min(
           MAX_TIMEOUT_MS,
           Math.max(1000, Number.isInteger(body.timeoutMs) ? body.timeoutMs : DEFAULT_TIMEOUT_MS),
@@ -2110,9 +2126,11 @@ async function main() {
     process.exit(0);
   };
 
+  const instanceId = crypto.randomUUID();
   const { server } = createGatewayServer({
     token,
     extToken,
+    instanceId,
     env: process.env,
     cuaBridge,
     cdpBridge,
@@ -2140,6 +2158,7 @@ async function main() {
       rt.gatewayFile,
       {
         pid: process.pid,
+        instanceId,
         port: actualPort,
         token,
         startedAt: new Date().toISOString(),

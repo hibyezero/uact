@@ -1116,7 +1116,7 @@ test('P1-1 & P1-2: .runtime/ blocked from external /shot & /ocr, UNC paths block
       statSync: () => { diskIoCalls++; return { isFile: () => true }; },
     };
     for (const unc of ['\\\\attacker.example\\share\\shot.png', '//attacker.example/share/shot.png']) {
-      const uncRes = validateOcrInputPath(unc, {}, { platform: 'win32', cwd: 'C:\\work', tmpdir: 'C:\\Temp', homedir: 'C:\\Users\\demo', ...countingFs });
+      const uncRes = validateOcrInputPath(unc, {}, { platform: 'win32', cwd: 'C:\\work', tmpdir: 'C:\\Temp', homedir: 'C:\\mock-home', ...countingFs });
       assert.equal(uncRes.ok, false);
       assert.equal(uncRes.status, 403);
       assert.equal(uncRes.code, 'ocr_path_forbidden');
