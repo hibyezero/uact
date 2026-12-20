@@ -296,6 +296,7 @@ test('Linux browser & ffmpeg detection across /usr/bin, /snap/bin, and PATH', ()
     height: 720,
     platform: 'linux',
     env: {},
+    geteuid: () => 1000,
   });
   assert.equal(launchDefault.includes('--use-angle=d3d11'), false);
   assert.equal(launchDefault.includes('--no-sandbox'), false);
@@ -306,8 +307,19 @@ test('Linux browser & ffmpeg detection across /usr/bin, /snap/bin, and PATH', ()
     height: 720,
     platform: 'linux',
     env: { UACT_NO_SANDBOX: '1' },
+    geteuid: () => 1000,
   });
   assert.equal(launchNoSandbox.includes('--no-sandbox'), true);
+
+  const launchRoot = buildBrowserLaunchArgs({
+    userDataDir: '/tmp/uact-p',
+    width: 1280,
+    height: 720,
+    platform: 'linux',
+    env: {},
+    geteuid: () => 0,
+  });
+  assert.equal(launchRoot.includes('--no-sandbox'), true);
 });
 
 test('LinuxBridge session detection (X11 / Wayland / Headless no_display) and wmctrl parsing', async () => {
@@ -1139,13 +1151,18 @@ print(json.dumps({
 }))
 `;
 
-  const pyRes = cp.spawnSync('python', ['-X', 'utf8', '-c', pyHarness], {
-    input: ATSPI_SNAP_SCRIPT,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 15_000,
-  });
-  assert.equal(pyRes.status, 0, `Python ATSPI harness failed: ${pyRes.stderr}`);
+  const pyCandidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  let pyRes = null;
+  for (const pyBin of pyCandidates) {
+    pyRes = cp.spawnSync(pyBin, ['-X', 'utf8', '-c', pyHarness], {
+      input: ATSPI_SNAP_SCRIPT,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    if (pyRes.error?.code !== 'ENOENT') break;
+  }
+  assert.equal(pyRes.status, 0, `Python ATSPI harness failed: ${pyRes.error?.message || pyRes.stderr}`);
   const out = JSON.parse(pyRes.stdout.trim());
 
   assert.equal(out.miss.ok, false);

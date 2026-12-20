@@ -59,15 +59,23 @@ test('CDP port whitelist & permanent 9223 block', () => {
 });
 
 test('launch absolute path whitelist defeats CWD/PATH hijacking', () => {
-  const ok = resolveAllowedAppPath('notepad');
-  assert.equal(ok.ok, true);
-  assert.equal(ok.exePath, 'C:\\Windows\\System32\\notepad.exe');
+  const winOk = resolveAllowedAppPath('notepad', {}, { platform: 'win32' });
+  assert.equal(winOk.ok, true);
+  assert.equal(winOk.exePath, 'C:\\Windows\\System32\\notepad.exe');
 
-  assert.equal(resolveAllowedAppPath('cmd.exe').ok, false);
-  assert.equal(resolveAllowedAppPath('..\\notepad.exe').ok, false);
+  assert.equal(resolveAllowedAppPath('cmd.exe', {}, { platform: 'win32' }).ok, false);
+  assert.equal(resolveAllowedAppPath('..\\notepad.exe', {}, { platform: 'win32' }).ok, false);
   // Relative entries in UACT_ALLOWED_APPS must be ignored
-  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil.exe' }).ok, false);
-  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=C:\\Windows\\..\\evil.exe' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil.exe' }, { platform: 'win32' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=C:\\Windows\\..\\evil.exe' }, { platform: 'win32' }).ok, false);
+
+  const linOk = resolveAllowedAppPath('gedit', {}, { platform: 'linux' });
+  assert.equal(linOk.ok, true);
+  assert.equal(linOk.exePath, '/usr/bin/gedit');
+  assert.equal(resolveAllowedAppPath('sh', {}, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('../gedit', {}, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil' }, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=/usr/bin/../evil' }, { platform: 'linux' }).ok, false);
 });
 
 test('upload root validation enforces separator boundary and blocks device paths', () => {
@@ -1142,7 +1150,10 @@ test('TargetAxStore --tail keeps latest N elements, screenshot path guard, and k
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.png')).ok, true);
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.jpg')).ext, '.jpg');
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'bad.exe')).ok, false);
+  const forbiddenShotPath = process.platform === 'win32' ? 'C:\\Windows\\System32\\evil.png' : '/etc/evil.png';
+  assert.equal(validateScreenshotOutPath(forbiddenShotPath).code, 'screenshot_path_forbidden');
   assert.equal(validateScreenshotOutPath('C:\\Windows\\System32\\evil.png').code, 'screenshot_path_forbidden');
+  assert.equal(validateScreenshotOutPath('\\\\server\\share\\evil.png').code, 'screenshot_path_forbidden');
 
   // CLI help & flag acceptance for key/press/hotkey/shot/snap --tail --limit
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1418,9 +1429,9 @@ test('render-video: option parsing, frame plan calculation, port/URL/C-drive gua
   assert.match(ffStr, /-c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p/);
   assert.match(ffStr, /-colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags \+faststart/);
 
-  const edgeMock = resolveBrowserExecutable('edge', {}, (p) => p.endsWith('msedge.exe'));
+  const edgeMock = resolveBrowserExecutable('edge', {}, (p) => p.endsWith('msedge.exe'), { platform: 'win32' });
   assert.equal(edgeMock.kind, 'edge');
-  const ffEnv = resolveFfmpegExecutable(null, { FFMPEG_EXE: 'D:\\custom\\ffmpeg.exe' }, (p) => p === 'D:\\custom\\ffmpeg.exe');
+  const ffEnv = resolveFfmpegExecutable(null, { FFMPEG_EXE: 'D:\\custom\\ffmpeg.exe' }, (p) => p === 'D:\\custom\\ffmpeg.exe', { platform: 'win32' });
   assert.equal(ffEnv, 'D:\\custom\\ffmpeg.exe');
   assert.equal(resolveFfmpegExecutable(null, {}, () => false), 'ffmpeg');
 
