@@ -14,10 +14,6 @@ import {
   validateAliasName,
   writeAliases,
 } from './lib/config.mjs';
-import {
-  parseRenderVideoOptions,
-  renderVideo,
-} from './lib/render-video.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -249,6 +245,9 @@ async function apiCall(method, route, body = null, { timeoutMs = 30_000 } = {}) 
 }
 
 const BOOLEAN_FLAGS = new Set([
+  'desktop',
+  'pin-instance',
+  'resume',
   'json',
   'human',
   'foreground',
@@ -272,9 +271,59 @@ const BOOLEAN_FLAGS = new Set([
   'no-auto-front',
   'exact',
   'help',
+  'no-observe',
+  'observe-tail',
+  'observe-forms',
 ]);
 
+// Opt-in post-action snapshot limiter for click/fill/key/press/hotkey/act.
+// Default behavior is unchanged: no snapshot unless --observe (daemon-side full delta).
+const OBSERVE_LIMIT_FLAGS = ['observe-max', 'observe-query', 'observe-tail', 'observe-forms', 'observe-frame'];
+const OBSERVE_FLAG_NAMES = ['observe', 'no-observe', ...OBSERVE_LIMIT_FLAGS];
+
+/**
+ * Resolve how a mutating command should report the page after acting.
+ *  - mode "none":    no snapshot (default, or forced by --no-observe)
+ *  - mode "daemon":  legacy --observe (daemon returns full since=latest snapshot)
+ *  - mode "limited": act without observe, then one bounded /snap (maxElements/query/tail/forms/frame)
+ */
+export function resolveObserveOptions(flags = {}) {
+  if (flags['no-observe']) return { mode: 'none' };
+  const hasLimit = OBSERVE_LIMIT_FLAGS.some((k) => flags[k] !== undefined && flags[k] !== false);
+  if (!hasLimit) return { mode: flags.observe ? 'daemon' : 'none' };
+  const snap = {};
+  if (flags['observe-max'] !== undefined) {
+    const n = Number.parseInt(String(flags['observe-max']), 10);
+    if (!Number.isInteger(n) || n <= 0) {
+      return { mode: 'error', message: '--observe-max must be a positive integer' };
+    }
+    snap.maxElements = n;
+  }
+  if (flags['observe-query'] !== undefined) snap.query = String(flags['observe-query']);
+  if (flags['observe-tail']) snap.tail = true;
+  if (flags['observe-forms']) snap.forms = true;
+  if (flags['observe-frame'] !== undefined) snap.frame = String(flags['observe-frame']);
+  return { mode: 'limited', snap };
+}
+
+async function attachLimitedObserve(res, target, observeOpts) {
+  if (!res?.ok || observeOpts?.mode !== 'limited') return res;
+  const sn = await apiCall('POST', '/snap', { target, ...observeOpts.snap }, { timeoutMs: 30_000 });
+  if (sn.ok) {
+    res.data.observe = sn.data?.text ?? null;
+    res.data.observeLimit = observeOpts.snap;
+  } else {
+    res.data.observeError = sn.data?.error || { code: 'unknown', message: 'limited observe snapshot failed' };
+  }
+  return res;
+}
+
 const ALLOWED_FLAGS_BY_CMD = {
+  setup: new Set(['instance', 'workspace', 'desktop', 'browser', 'upload-dir', 'json']),
+  doctor: new Set(['instance', 'workspace', 'browser', 'upload-dir', 'json']),
+  flow: new Set(['workspace', 'name', 'stdin', 'json']),
+  collect: new Set(['instance', 'workspace', 'job', 'resume', 'json']),
+  mcp: new Set(['instance', 'workspace', 'pin-instance', 'browser', 'upload-dir']),
   daemon: new Set(['port', 'browser-only', 'json']),
   health: new Set(['json']),
   alias: new Set(['json']),
@@ -288,15 +337,15 @@ const ALLOWED_FLAGS_BY_CMD = {
   'bring-to-front': new Set(['json']),
   'wait-human': new Set(['reason', 'until-text', 'timeout', 'no-auto-front', 'json']),
   verify: new Set(['checks-json', 'checks-file', 'stdin', 'stable-samples', 'timeout', 'json']),
-  snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'json']),
+  snap: new Set(['since', 'query', 'max-elements', 'max', 'limit', 'tail', 'forms', 'frame', 'no-snap', 'screenshot', 'session', 'timeout', 'flows', 'json']),
   shot: new Set(['foreground', 'session', 'timeout', 'json']),
   ocr: new Set(['query', 'exact', 'engine', 'lang', 'min-score', 'max', 'foreground', 'file', 'timeout', 'json']),
-  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
-  click: new Set(['selector', 'x', 'y', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
-  fill: new Set(['selector', 'from-env', 'human', 'activate', 'foreground', 'observe', 'hud', 'auto-front-on-block', 'json']),
-  key: new Set(['human', 'foreground', 'observe', 'json']),
-  press: new Set(['human', 'foreground', 'observe', 'json']),
-  hotkey: new Set(['human', 'foreground', 'observe', 'json']),
+  act: new Set(['steps', 'steps-file', 'stdin', 'human', 'activate', 'foreground', ...OBSERVE_FLAG_NAMES, 'hud', 'auto-front-on-block', 'delay-ms', 'session', 'revision', 'timeout', 'json']),
+  click: new Set(['selector', 'x', 'y', 'human', 'activate', 'foreground', ...OBSERVE_FLAG_NAMES, 'hud', 'auto-front-on-block', 'hold-ms', 'json']),
+  fill: new Set(['selector', 'from-env', 'human', 'activate', 'foreground', ...OBSERVE_FLAG_NAMES, 'hud', 'auto-front-on-block', 'json']),
+  key: new Set(['human', 'foreground', ...OBSERVE_FLAG_NAMES, 'json']),
+  press: new Set(['human', 'foreground', ...OBSERVE_FLAG_NAMES, 'json']),
+  hotkey: new Set(['human', 'foreground', ...OBSERVE_FLAG_NAMES, 'json']),
   scroll: new Set(['ref', 'delta-x', 'delta-y', 'direction', 'duration', 'human', 'observe', 'json']),
   drag: new Set(['from-ref', 'to-ref', 'dx', 'dy', 'x1', 'y1', 'x2', 'y2', 'duration', 'human', 'observe', 'json']),
   eval: new Set(['expr', 'stdin', 'isolated', 'allow-main-eval', 'no-await', 'json']),
@@ -319,7 +368,10 @@ const ALLOWED_FLAGS_BY_CMD = {
   ]),
 };
 
-function parseFlags(argv) {
+export function parseFlags(argv, command) {
+  // render-video already accepts --browser <executable>. Only MCP setup uses it as a switch.
+  const isBoolean = key => BOOLEAN_FLAGS.has(key) ||
+    (key === 'browser' && ['mcp', 'doctor', 'setup'].includes(command));
   const pos = [];
   const flags = {};
   const missingValueFlags = [];
@@ -338,7 +390,7 @@ function parseFlags(argv) {
       if (eq > 0) {
         const key = tok.slice(2, eq);
         const val = tok.slice(eq + 1);
-        flags[key] = BOOLEAN_FLAGS.has(key) ? (val !== 'false' && val !== '0') : val;
+        flags[key] = isBoolean(key) ? (val !== 'false' && val !== '0') : val;
       } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
@@ -348,7 +400,7 @@ function parseFlags(argv) {
             list.push(argv[++i]);
           }
           flags.files = list;
-        } else if (BOOLEAN_FLAGS.has(key)) {
+        } else if (isBoolean(key)) {
           flags[key] = true;
         } else if (next !== undefined && !next.startsWith('--')) {
           flags[key] = next;
@@ -471,11 +523,38 @@ async function handleDaemon(sub, flags) {
     if (flags['browser-only']) spawnArgs.push('--browser-only');
 
     fs.mkdirSync(rt.dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+    const spawnEnv = { ...process.env, ...(flags.port ? { UACT_PORT: String(flags.port) } : {}) };
+    if (process.platform === 'win32' && !process.env.UACT_RUNTIME_DIR) {
+      const readUserRegEnv = (name) => {
+        try {
+          const out = cp.execFileSync('reg.exe', ['query', 'HKCU\\Environment', '/v', name], {
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 1500,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          const m = out.match(new RegExp(`^\\s*${name}\\s+REG_(?:EXPAND_)?SZ\\s+(.+)$`, 'im'));
+          return m ? m[1].trim() : '';
+        } catch {
+          return '';
+        }
+      };
+      const regAllow = readUserRegEnv('UACT_ALLOW_EXT_CDP');
+      if (regAllow === '1' && !spawnEnv.UACT_ALLOW_EXT_CDP) spawnEnv.UACT_ALLOW_EXT_CDP = '1';
+      const regInst = readUserRegEnv('UACT_EXT_CDP_INSTANCES');
+      if (regInst) {
+        const merged = new Set([
+          ...String(spawnEnv.UACT_EXT_CDP_INSTANCES || '').split(',').map((s) => s.trim()).filter(Boolean),
+          ...regInst.split(',').map((s) => s.trim()).filter(Boolean),
+        ]);
+        if (merged.size > 0) spawnEnv.UACT_EXT_CDP_INSTANCES = [...merged].join(',');
+      }
+    }
     const child = cp.spawn(process.execPath, spawnArgs, {
       detached: true,
       windowsHide: true,
       stdio: 'ignore',
-      env: { ...process.env, ...(flags.port ? { UACT_PORT: String(flags.port) } : {}) },
+      env: spawnEnv,
     });
     child.unref();
 
@@ -576,8 +655,13 @@ export function resolveStepsFromEnv(steps, env = process.env) {
 }
 
 function usage() {
-  return `uact v2.7 — Unified Native Desktop (Windows UIA / Linux X11+Wayland+AT-SPI2) + Zero-Port Chrome/Edge Extension (uact-ext) + Android ADB + Local OCR CLI
+  return `uact v2.11.1 — Chrome/Edge automation on authorized tabs · optional desktop, Android and OCR
 Usage (recommended: uact ... or node uact.mjs ...):
+  uact setup [--desktop] [--instance <alias|id>] [--workspace <recipeDir>] [--browser [--upload-dir <dir>]] [--json]
+  uact doctor [--instance <alias|id>] [--workspace <recipeDir>] [--browser [--upload-dir <dir>]] [--json]
+  uact flow learn|match|run|repair <extTarget> --workspace <flowDir> [--name <slug>] [--stdin] [--json] (see FLOW.md)
+  uact collect --instance <alias|id> --workspace <recipeDir> --job <name> [--resume] [--json]
+  uact mcp --instance <alias|id> [--pin-instance] --workspace <recipeDir> [--browser [--upload-dir <dir>]] (stdio; see BROWSER-MCP.md)
   uact health [--json]
   uact alias set <name> <instanceId> | list | rm <name> [--json]
   uact targets [--ports 9222,9332] [--no-ext] [--instance <nameOrId>] [--app <name>] [--pid <n>] [--on-screen] [--json]
@@ -628,6 +712,9 @@ Android --steps ops (for "uact act adb:<serial> --steps '<json>'"):
   {"op":"key","key":"Back|Home|Enter|KEYCODE_..."} | {"op":"scroll","deltaY":600} | {"op":"drag","ref":"a1:2","toRef":"a1:8"}
   {"op":"launch","package":"com.android.settings"} (or "com.android.settings/.Settings") | {"op":"shot","screenshotPath":"..."} | {"op":"wait","ms":500}
 Run "uact <command> --help" for per-command details.
+Post-action snapshot (click/fill/key/press/hotkey/act): default = none. --observe = full since=latest delta (legacy).
+  Bounded instead: --observe-max <n> [--observe-query <str>] [--observe-tail] [--observe-forms] [--observe-frame <f>]
+  Force none: --no-observe (overrides --observe and --observe-*).
 `;
 }
 
@@ -657,6 +744,7 @@ Android (adb:) step ops:
   click | click_ocr | fill | type | key | press_key | scroll | drag | shot | launch | wait
 Tip: Pass --activate on anti-bot pages with --human so Chrome lifts 1Hz background-tab throttling for full 60Hz Bezier mouse paths.
 Tip: On PowerShell, use --stdin or --steps-file for complex JSON to avoid quote escaping issues.
+Tip: --observe-max <n> [--observe-query <str>] [--observe-tail] [--observe-forms] returns one bounded snapshot after acting; --no-observe forces none.
 `,
   scroll: `Usage: uact scroll <target> [deltaY] [--delta-x <n>] [--delta-y <n>] [--direction <up|down|left|right>] [--ref <ref>] [--duration <ms>] [--human] [--observe] [--json]
 Example: uact scroll adb:emulator-5554 600 --human
@@ -673,11 +761,12 @@ Note: ext: targets default to safe isolated-world eval (zero Runtime.enable). Do
   upload: `Usage: uact upload <extTarget|cdpTarget> (--ref <ref> | --selector <css> | --trigger-ref <ref> | --trigger-selector <css>) --files <p1> [p2...] [--human] [--json]
 Tip: Use --trigger-ref on visible upload buttons (even with pointer-events:none labels) to intercept hidden <input type="file"> pickers without OS dialogs.
 `,
-  snap: `Usage: uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max-elements <n>|--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--timeout <n>] [--json]
+  snap: `Usage: uact snap <target> [--since <id|latest>] [--query <str>] [--forms] [--frame <main|iframe|idx|substr>] [--max-elements <n>|--max <n>|--limit <n>] [--tail] [--screenshot <path>] [--no-snap] [--timeout <n>] [--flows <trustedDir>] [--json]
+For an ext: target, --flows includes a read-only flow match. It never runs a stored action.
 Note: Use --forms to keep ONLY interactive form controls/labels (huge token saver); --frame iframe/main/0/1/<substr> filters frames; --tail keeps latest N elements from bottom; --no-snap with --screenshot skips AX tree capture.
 `,
   shot: `Usage: uact shot <target> [outPath] [--foreground] [--timeout <n>] [--json]
-Note: Captures a screenshot of a browser (ext:/cdp:) or desktop (win:/lin:) target directly to outPath (default: <os.tmpdir>/uact-shot-<ts>.png). For occluded GPU/Electron windows, pass --foreground.
+Note: Captures a screenshot of a browser (ext:/cdp:), desktop (win:/lin:), or Android (adb:) target directly to outPath (default: uact-shot-<ts>.png in the OS temp directory). For occluded GPU/Electron windows, pass --foreground.
 `,
   ocr: `Usage: uact ocr <target|imagePath> [--query <pat>] [--exact] [--engine auto|rapidocr|winrt|tesseract] [--lang <lang>] [--min-score <n>] [--max <n>] [--foreground] [--file <path>] [--timeout <n>] [--json]
 
@@ -735,13 +824,39 @@ async function main() {
   }
 
   const cmd = argv[0];
-  const { pos, flags, missingValueFlags } = parseFlags(argv.slice(1));
+  const { pos, flags, missingValueFlags } = parseFlags(argv.slice(1), cmd);
   if (flags.help) {
     process.stdout.write(subcmdUsage(cmd));
     process.exit(EXIT_CODES.OK);
   }
   const asJson = Boolean(flags.json);
   assertAllowedFlags(cmd, flags, missingValueFlags, asJson);
+
+  if (cmd === 'setup' || cmd === 'doctor') {
+    if (pos.length) throw new Error(subcmdUsage(cmd));
+    const { runSetup } = await import('./lib/setup.mjs');
+    process.exitCode = await runSetup(cmd, flags, apiCall);
+    return;
+  }
+
+  if (cmd === 'flow') {
+    const { runFlow } = await import('./lib/flow.mjs');
+    process.exitCode = await runFlow(pos, flags, apiCall);
+    return;
+  }
+
+  if (cmd === 'collect' || cmd === 'mcp') {
+    if (pos.length || !flags.workspace || !flags.instance || (cmd === 'collect' && !flags.job)) {
+      throw new Error(subcmdUsage(cmd));
+    }
+    if ((flags.browser && !flags['pin-instance']) ||
+        ('upload-dir' in flags && (!flags.browser || !flags['upload-dir']))) {
+      throw new Error('Browser tools require --browser --pin-instance and a fixed instance ID. File inputs also require --upload-dir.');
+    }
+    const { runCollection } = await import('./lib/collection.mjs');
+    process.exitCode = await runCollection(cmd, flags, apiCall);
+    return;
+  }
 
   if (cmd === 'daemon') {
     await handleDaemon(pos[0] || 'status', flags);
@@ -750,6 +865,7 @@ async function main() {
 
   if (cmd === 'render-video') {
     try {
+      const { parseRenderVideoOptions, renderVideo } = await import('./lib/render-video.mjs');
       const opts = parseRenderVideoOptions(pos, flags);
       const result = await renderVideo(opts);
       printOutput(result, {
@@ -1040,11 +1156,22 @@ async function main() {
     if (flags.timeout) body.timeoutMs = Number.parseInt(String(flags.timeout), 10);
     const res = await apiCall('POST', '/snap', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
+    if (flags.flows) {
+      const { runFlow } = await import('./lib/flow.mjs');
+      let match = { ok: false, reason: 'human_required' };
+      if (!res.data.challengeHint) {
+        await runFlow(['match', target], { workspace: flags.flows }, apiCall, {
+          stdout: { write: line => { match = JSON.parse(line); } },
+        });
+      }
+      res.data.flowMatch = match;
+    }
     printOutput(res.data, {
       asJson,
       formatter: (d) => {
         if (d.noSnap) return `SHOT saved=${d.screenshotPath || '?'} bytes=${d.screenshotBytes ?? '?'}`;
-        return d.screenshotPath ? `${d.text}\nscreenshot=${d.screenshotPath} (${d.screenshotBytes ?? '?'} bytes)` : d.text;
+        const text = d.screenshotPath ? `${d.text}\nscreenshot=${d.screenshotPath} (${d.screenshotBytes ?? '?'} bytes)` : d.text;
+        return d.flowMatch ? text + '\nflow_match=' + JSON.stringify(d.flowMatch) : text;
       },
     });
     return;
@@ -1138,14 +1265,18 @@ async function main() {
       const keyName = String(pos[1]);
       step = isDesktop ? { op: 'press_key', key: keyName } : { op: 'key', key: keyName };
     }
+    const keyObserve = resolveObserveOptions(flags);
+    if (keyObserve.mode === 'error') {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: keyObserve.message } }, 400, asJson);
+    }
     const body = {
       target,
       steps: [step],
       human: Boolean(flags.human),
       foreground: Boolean(flags.foreground),
-      observe: Boolean(flags.observe),
+      observe: keyObserve.mode === 'daemon',
     };
-    const res = await apiCall('POST', '/act', body);
+    const res = await attachLimitedObserve(await apiCall('POST', '/act', body), target, keyObserve);
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, {
       asJson,
@@ -1196,7 +1327,12 @@ async function main() {
     if (flags.human) body.human = true;
     if (flags.activate) body.activate = true;
     if (flags.foreground) body.foreground = true;
-    if (flags.observe) body.observe = true;
+    const actObserve = resolveObserveOptions(flags);
+    if (actObserve.mode === 'error') {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: actObserve.message } }, 400, asJson);
+    }
+    if (actObserve.mode === 'daemon') body.observe = true;
+    else if (flags['no-observe'] || actObserve.mode === 'limited') body.observe = false;
     if (flags.hud) body.hud = true;
     if (flags['auto-front-on-block']) body.autoFrontOnBlock = true;
     if (flags['delay-ms']) body.delayMs = Number.parseInt(String(flags['delay-ms']), 10);
@@ -1213,7 +1349,11 @@ async function main() {
       body.steps = envStepsRes.steps;
     }
 
-    const res = await apiCall('POST', '/act', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 });
+    const res = await attachLimitedObserve(
+      await apiCall('POST', '/act', body, { timeoutMs: (body.timeoutMs || 25_000) + 5000 }),
+      body.target,
+      actObserve,
+    );
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, {
       asJson,
@@ -1286,17 +1426,21 @@ async function main() {
           : { op: 'fill', ref: refOrToken, value: String(effectiveVal), ...(isSecret ? { secret: true } : {}) };
       }
     }
+    const clickObserve = resolveObserveOptions(flags);
+    if (clickObserve.mode === 'error') {
+      return failAndExit({ ok: false, error: { code: 'invalid_args', message: clickObserve.message } }, 400, asJson);
+    }
     const body = {
       target,
       steps: [step],
       human: Boolean(flags.human),
       ...(flags.activate ? { activate: true } : {}),
       foreground: Boolean(flags.foreground),
-      observe: Boolean(flags.observe),
+      observe: clickObserve.mode === 'daemon',
       ...(flags.hud ? { hud: true } : {}),
       ...(flags['auto-front-on-block'] ? { autoFrontOnBlock: true } : {}),
     };
-    const res = await apiCall('POST', '/act', body);
+    const res = await attachLimitedObserve(await apiCall('POST', '/act', body), target, clickObserve);
     if (!res.ok) return failAndExit(res.data, res.status, asJson);
     printOutput(res.data, {
       asJson,

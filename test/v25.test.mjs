@@ -277,10 +277,10 @@ test('ext/background.js VM: bringToFront + drawAttention, userAddedTabs closeTab
   assert.equal(closeRefused.error?.status, 403);
   assert.equal(removedTabs.includes(101), false);
 
-  // D. closeTab ALLOWS userAddedTabs when forceBeforeUnload=true (maitian path)
+  // D. closeTab ALLOWS userAddedTabs when forceBeforeUnload=true (opt-in path)
   await sandbox.__test.handleRpc(3, 'closeTab', { tabId: 101, forceBeforeUnload: true });
-  const closeMaitian = sentMessages.find((m) => m.id === 3);
-  assert.equal(closeMaitian.result?.ok, true);
+  const closeOptIn = sentMessages.find((m) => m.id === 3);
+  assert.equal(closeOptIn.result?.ok, true);
   assert.equal(removedTabs.includes(101), true);
 
   // E. Re-add tab 102 as userAdded, verify force=true closes it

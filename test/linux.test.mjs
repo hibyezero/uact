@@ -296,6 +296,7 @@ test('Linux browser & ffmpeg detection across /usr/bin, /snap/bin, and PATH', ()
     height: 720,
     platform: 'linux',
     env: {},
+    geteuid: () => 1000,
   });
   assert.equal(launchDefault.includes('--use-angle=d3d11'), false);
   assert.equal(launchDefault.includes('--no-sandbox'), false);
@@ -306,8 +307,19 @@ test('Linux browser & ffmpeg detection across /usr/bin, /snap/bin, and PATH', ()
     height: 720,
     platform: 'linux',
     env: { UACT_NO_SANDBOX: '1' },
+    geteuid: () => 1000,
   });
   assert.equal(launchNoSandbox.includes('--no-sandbox'), true);
+
+  const launchRoot = buildBrowserLaunchArgs({
+    userDataDir: '/tmp/uact-p',
+    width: 1280,
+    height: 720,
+    platform: 'linux',
+    env: {},
+    geteuid: () => 0,
+  });
+  assert.equal(launchRoot.includes('--no-sandbox'), true);
 });
 
 test('LinuxBridge session detection (X11 / Wayland / Headless no_display) and wmctrl parsing', async () => {
@@ -926,22 +938,40 @@ test('P0-3: validateScreenshotOutPath blocks NUL bytes, existing symlinks, and s
     fs.mkdirSync(outsideDir, { recursive: true });
     const linkDir = path.join(allowedDir, 'escape-dir');
     fs.symlinkSync(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const env = { UACT_UPLOAD_ROOTS: allowedDir, UACT_RUNTIME_DIR: path.join(realBase, 'runtime') };
+    const opts = { platform: process.platform, cwd: allowedDir, tmpdir: allowedDir, homedir: allowedDir };
     const escaped = validateScreenshotOutPath(
       path.join(linkDir, 'nonexistent', 'evil.png'),
-      { UACT_UPLOAD_ROOTS: allowedDir },
-      { platform: process.platform, cwd: allowedDir, tmpdir: allowedDir, homedir: allowedDir },
+      env,
+      opts,
     );
     assert.equal(escaped.ok, false);
     assert.equal(escaped.code, 'screenshot_path_forbidden');
 
-    const legit = validateScreenshotOutPath(
-      path.join(allowedDir, 'nested', 'ok.png'),
-      { UACT_UPLOAD_ROOTS: allowedDir },
-      { platform: process.platform, cwd: allowedDir, tmpdir: allowedDir, homedir: allowedDir },
-    );
+    const legit = validateScreenshotOutPath(path.join(allowedDir, 'nested', 'ok.png'), env, opts);
     assert.equal(legit.ok, true);
   } finally {
     fs.rmSync(realBase, { recursive: true, force: true });
+  }
+});
+
+test('P0-3: Windows screenshot paths respect upload root overrides regardless of host TEMP', () => {
+  const opts = {
+    platform: 'win32', cwd: 'D:/work', tmpdir: 'D:/temp', homedir: 'D:/home',
+    deniedRuntimeDir: 'D:/runtime',
+    realpathSync: (p) => p,
+    lstatSync: () => ({ isSymbolicLink: () => false, isDirectory: () => false }),
+  };
+  const env = { UACT_UPLOAD_ROOTS: 'D:/allowed' };
+  assert.equal(validateScreenshotOutPath('D:/allowed/ok.png', env, opts).ok, true);
+  const defaults = getUploadRoots({}, { platform: 'win32', realpathSync: opts.realpathSync });
+  assert.equal(defaults.length, 2);
+  for (const dir of defaults) {
+    const target = path.win32.join(dir, 'shot.png');
+    assert.equal(validateScreenshotOutPath(target, {}, opts).ok, true, target);
+    const denied = validateScreenshotOutPath(target, env, opts);
+    assert.equal(denied.ok, false, target);
+    assert.equal(denied.code, 'screenshot_path_forbidden', target);
   }
 });
 
@@ -1121,13 +1151,18 @@ print(json.dumps({
 }))
 `;
 
-  const pyRes = cp.spawnSync('python', ['-X', 'utf8', '-c', pyHarness], {
-    input: ATSPI_SNAP_SCRIPT,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 15_000,
-  });
-  assert.equal(pyRes.status, 0, `Python ATSPI harness failed: ${pyRes.stderr}`);
+  const pyCandidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  let pyRes = null;
+  for (const pyBin of pyCandidates) {
+    pyRes = cp.spawnSync(pyBin, ['-X', 'utf8', '-c', pyHarness], {
+      input: ATSPI_SNAP_SCRIPT,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    if (pyRes.error?.code !== 'ENOENT') break;
+  }
+  assert.equal(pyRes.status, 0, `Python ATSPI harness failed: ${pyRes.error?.message || pyRes.stderr}`);
   const out = JSON.parse(pyRes.stdout.trim());
 
   assert.equal(out.miss.ok, false);

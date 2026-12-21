@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import {
   PINNED_EXT_ORIGIN,
@@ -59,15 +59,23 @@ test('CDP port whitelist & permanent 9223 block', () => {
 });
 
 test('launch absolute path whitelist defeats CWD/PATH hijacking', () => {
-  const ok = resolveAllowedAppPath('notepad');
-  assert.equal(ok.ok, true);
-  assert.equal(ok.exePath, 'C:\\Windows\\System32\\notepad.exe');
+  const winOk = resolveAllowedAppPath('notepad', {}, { platform: 'win32' });
+  assert.equal(winOk.ok, true);
+  assert.equal(winOk.exePath, 'C:\\Windows\\System32\\notepad.exe');
 
-  assert.equal(resolveAllowedAppPath('cmd.exe').ok, false);
-  assert.equal(resolveAllowedAppPath('..\\notepad.exe').ok, false);
+  assert.equal(resolveAllowedAppPath('cmd.exe', {}, { platform: 'win32' }).ok, false);
+  assert.equal(resolveAllowedAppPath('..\\notepad.exe', {}, { platform: 'win32' }).ok, false);
   // Relative entries in UACT_ALLOWED_APPS must be ignored
-  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil.exe' }).ok, false);
-  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=C:\\Windows\\..\\evil.exe' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil.exe' }, { platform: 'win32' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=C:\\Windows\\..\\evil.exe' }, { platform: 'win32' }).ok, false);
+
+  const linOk = resolveAllowedAppPath('gedit', {}, { platform: 'linux' });
+  assert.equal(linOk.ok, true);
+  assert.equal(linOk.exePath, '/usr/bin/gedit');
+  assert.equal(resolveAllowedAppPath('sh', {}, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('../gedit', {}, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=evil' }, { platform: 'linux' }).ok, false);
+  assert.equal(resolveAllowedAppPath('evil', { UACT_ALLOWED_APPS: 'evil=/usr/bin/../evil' }, { platform: 'linux' }).ok, false);
 });
 
 test('upload root validation enforces separator boundary and blocks device paths', () => {
@@ -217,6 +225,7 @@ test('HTTP gateway security: real fetch auth, Origin/Sec-Fetch-Site/Host 403, 41
     const bodyOk = await rOk.json();
     assert.equal(bodyOk.ok, true);
     assert.equal(bodyOk.integrityLevel, 'Medium');
+    assert.ok(typeof bodyOk.instanceId === 'string' && bodyOk.instanceId.length >= 8);
 
     // 3. Origin header -> TCP socket destroyed immediately (anti no-cors loopback port-probe)
     await assert.rejects(
@@ -926,7 +935,7 @@ test('uact-ext VM: A6 userCanceledTabs blocks getTab/updateTab/sendCommand, B2 f
   assert.ok(typeof onEventHandler === 'function');
   dbgCalls.length = 0;
   onEventHandler({ tabId: 502 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'normal' });
-  onEventHandler({ tabId: 501 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'maitian' });
+  onEventHandler({ tabId: 501 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'opt-in' });
   await new Promise((r) => setTimeout(r, 10));
   const dialogHandles = dbgCalls.filter((c) => c.op === 'sendCommand' && c.method === 'Page.handleJavaScriptDialog');
   assert.equal(dialogHandles.length, 1);
@@ -1084,6 +1093,22 @@ test('/ext-cdp dual gate, 9-method allowlist, canonical upload path, 16MiB limit
     const setFilesCall = cdpSent.find((c) => c.method === 'DOM.setFileInputFiles');
     assert.ok(setFilesCall);
     assert.equal(setFilesCall.params.files[0], fs.realpathSync(sampleFile));
+    // Anti-bot hygiene: attach must NOT pin Emulation.setFocusEmulationEnabled(true) by default
+    assert.equal(cdpSent.some((c) => c.method === 'Emulation.setFocusEmulationEnabled'), false);
+
+    // Opt-in transient focusEmulation pulses true -> method -> false
+    cdpSent.length = 0;
+    const rFocus = await makePost(portOn, '/ext-cdp', {
+      target: 'ext:instA:11',
+      method: 'Runtime.evaluate',
+      params: { expression: '1' },
+      focusEmulation: true,
+    });
+    assert.equal(rFocus.status, 200);
+    assert.deepEqual(
+      cdpSent.map((c) => (c.method === 'Emulation.setFocusEmulationEnabled' ? `focus:${c.params.enabled}` : c.method)),
+      ['focus:true', 'Runtime.evaluate', 'focus:false'],
+    );
 
     // Page.captureScreenshot > 256KiB is NOT truncated
     const rShot = await makePost(portOn, '/ext-cdp', { target: 'ext:instA:11', method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 70 } });
@@ -1125,7 +1150,10 @@ test('TargetAxStore --tail keeps latest N elements, screenshot path guard, and k
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.png')).ok, true);
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'demo.jpg')).ext, '.jpg');
   assert.equal(validateScreenshotOutPath(path.join(os.tmpdir(), 'bad.exe')).ok, false);
+  const forbiddenShotPath = process.platform === 'win32' ? 'C:\\Windows\\System32\\evil.png' : '/etc/evil.png';
+  assert.equal(validateScreenshotOutPath(forbiddenShotPath).code, 'screenshot_path_forbidden');
   assert.equal(validateScreenshotOutPath('C:\\Windows\\System32\\evil.png').code, 'screenshot_path_forbidden');
+  assert.equal(validateScreenshotOutPath('\\\\server\\share\\evil.png').code, 'screenshot_path_forbidden');
 
   // CLI help & flag acceptance for key/press/hotkey/shot/snap --tail --limit
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1277,16 +1305,13 @@ test('Self-developed WinBridge formatDesktopSnapshot filters noise, supports que
   assert.doesNotMatch(s2.text, /Save/);
 });
 
-test('render-video: option parsing, frame plan calculation, port/URL guards, and CLI flags', () => {
+test('render-video: option parsing, frame plan calculation, port/URL/C-drive guards, and CLI flags', () => {
   const fakeStatFile = () => ({ isFile: () => true });
-  const demoHtml = path.join(os.tmpdir(), 'demo.html');
-  const demoOut = path.join(os.tmpdir(), 'out.mp4');
-  const demoO = path.join(os.tmpdir(), 'o.mp4');
 
   // 1. Defaults + local HTML file resolution
   const opts = parseRenderVideoOptions(
-    [demoHtml],
-    { out: demoOut },
+    ['D:\\example\\tmp\\demo.html'],
+    { out: 'D:\\example\\tmp\\out.mp4' },
     {},
     { statFn: fakeStatFile },
   );
@@ -1297,35 +1322,45 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   assert.equal(opts.preset, 'medium');
   assert.equal(opts.duration, null);
   assert.equal(opts.frames, null);
-  assert.match(opts.targetUrl, /^file:\/\/\/.*\/demo\.html$/i);
+  assert.equal(opts.targetUrl, pathToFileURL(path.resolve('D:\\example\\tmp\\demo.html')).href);
 
   // 2. Odd dimensions rejected (yuv420p safety), invalid preset/crf/missing --out rejected
   assert.throws(
-    () => parseRenderVideoOptions([demoHtml], { out: demoO, width: '1921' }, {}, { statFn: fakeStatFile }),
+    () => parseRenderVideoOptions(['D:\\example\\tmp\\demo.html'], { out: 'D:\\example\\tmp\\o.mp4', width: '1921' }, {}, { statFn: fakeStatFile }),
     (e) => e.code === 'invalid_args' && /even integer/.test(e.message),
   );
   assert.throws(
-    () => parseRenderVideoOptions([demoHtml], { out: demoO, preset: 'turbo' }, {}, { statFn: fakeStatFile }),
+    () => parseRenderVideoOptions(['D:\\example\\tmp\\demo.html'], { out: 'D:\\example\\tmp\\o.mp4', preset: 'turbo' }, {}, { statFn: fakeStatFile }),
     (e) => e.code === 'invalid_args',
   );
   assert.throws(
-    () => parseRenderVideoOptions([demoHtml], { out: demoO, crf: '60' }, {}, { statFn: fakeStatFile }),
+    () => parseRenderVideoOptions(['D:\\example\\tmp\\demo.html'], { out: 'D:\\example\\tmp\\o.mp4', crf: '60' }, {}, { statFn: fakeStatFile }),
     (e) => e.code === 'invalid_args',
   );
   assert.throws(
-    () => parseRenderVideoOptions([demoHtml], {}, {}, { statFn: fakeStatFile }),
+    () => parseRenderVideoOptions(['D:\\example\\tmp\\demo.html'], {}, {}, { statFn: fakeStatFile }),
     (e) => e.code === 'invalid_args' && /--out/.test(e.message),
   );
 
-  // 3. Security guards: forbidden Gemini URL, port 9223 & non-loopback WS
+  // 3. Security guards: forbidden Gemini URL, C: drive output & temp dir, port 9223 & non-loopback WS
   assert.throws(
-    () => parseRenderVideoOptions(['https://gemini.google.com/app'], { out: demoO }, {}),
+    () => parseRenderVideoOptions(['https://gemini.google.com/app'], { out: 'D:\\example\\tmp\\o.mp4' }, {}),
     (e) => e.code === 'url_forbidden' && e.status === 403,
   );
   assert.throws(
-    () => parseRenderVideoOptions(['https://bard.google.com/'], { out: demoO }, {}),
+    () => parseRenderVideoOptions(['https://bard.google.com/'], { out: 'D:\\example\\tmp\\o.mp4' }, {}),
     (e) => e.code === 'url_forbidden' && e.status === 403,
   );
+  if (process.platform === 'win32') {
+    assert.throws(
+      () => parseRenderVideoOptions(['D:\\example\\tmp\\demo.html'], { out: 'C:\\temp\\bad.mp4' }, {}, { statFn: fakeStatFile }),
+      (e) => e.code === 'forbidden' && e.status === 403,
+    );
+    assert.throws(
+      () => createRenderTempDir({ UACT_RENDER_TMP_DIR: 'C:\\Windows\\Temp\\uact-bad' }),
+      (e) => e.code === 'forbidden' && e.status === 403,
+    );
+  }
 
   assert.throws(() => assertSafeDebugPort(9223), (e) => e.code === 'port_forbidden');
   assert.throws(() => assertSafeDebugPort(0), (e) => e.code === 'port_forbidden');
@@ -1336,7 +1371,7 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
     (e) => e.code === 'port_forbidden',
   );
   assert.throws(
-    () => parseDevToolsWsUrl('DevTools listening on ws://192.168.1.9:43210/devtools/browser/abc'),
+    () => parseDevToolsWsUrl('DevTools listening on ws://192.0.2.9:43210/devtools/browser/abc'),
     (e) => e.code === 'port_forbidden',
   );
   const parsedWs = parseDevToolsWsUrl('DevTools listening on ws://127.0.0.1:51234/devtools/browser/guid-1');
@@ -1364,8 +1399,7 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   assert.throws(() => computeRenderPlan({ fps: 24 }), (e) => e.code === 'invalid_args');
 
   // 5. Launch args, ffmpeg args, browser/ffmpeg resolution
-  const tmpProfile = path.join(os.tmpdir(), 'uact-render-1');
-  const launchArgs = buildBrowserLaunchArgs({ userDataDir: tmpProfile, width: 1920, height: 1080, platform: 'win32' });
+  const launchArgs = buildBrowserLaunchArgs({ userDataDir: 'D:\\example\\tmp\\uact-render-1', width: 1920, height: 1080, platform: 'win32' });
   for (const requiredFlag of [
     '--headless=new',
     '--remote-debugging-port=0',
@@ -1377,7 +1411,7 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
     '--force-color-profile=srgb',
     '--use-angle=d3d11',
     '--force_high_performance_gpu',
-    `--user-data-dir=${tmpProfile}`,
+    '--user-data-dir=D:\\example\\tmp\\uact-render-1',
   ]) {
     assert.ok(launchArgs.includes(requiredFlag), `Missing launch flag: ${requiredFlag}`);
   }
@@ -1388,17 +1422,18 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   assert.match(prelude, /0\.001/);
   assert.match(prelude, /waitVisibleImages/);
 
-  const ffArgs = buildFfmpegArgs({ fps: 24, preset: 'medium', crf: 17, outPath: demoOut });
+  const ffArgs = buildFfmpegArgs({ fps: 24, preset: 'medium', crf: 17, outPath: 'D:\\example\\tmp\\out.mp4' });
   const ffStr = ffArgs.join(' ');
   assert.match(ffStr, /-f image2pipe -vcodec png -r 24 -i pipe:0/);
   assert.match(ffStr, /colorspace=ispace=bt709:irange=pc:iprimaries=bt709:itrc=srgb:space=bt709:range=tv:primaries=bt709:trc=bt709:format=yuv420p/);
   assert.match(ffStr, /-c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p/);
   assert.match(ffStr, /-colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags \+faststart/);
 
-  const edgeMock = resolveBrowserExecutable('edge', {}, (p) => p.endsWith('msedge.exe'));
+  const edgeMock = resolveBrowserExecutable('edge', {}, (p) => p.endsWith('msedge.exe'), { platform: 'win32' });
   assert.equal(edgeMock.kind, 'edge');
-  const ffEnv = resolveFfmpegExecutable(null, { FFMPEG_EXE: '/custom/ffmpeg' }, (p) => p === '/custom/ffmpeg');
-  assert.equal(ffEnv, '/custom/ffmpeg');
+  const ffEnv = resolveFfmpegExecutable(null, { FFMPEG_EXE: 'D:\\custom\\ffmpeg.exe' }, (p) => p === 'D:\\custom\\ffmpeg.exe', { platform: 'win32' });
+  assert.equal(ffEnv, 'D:\\custom\\ffmpeg.exe');
+  assert.equal(resolveFfmpegExecutable(null, {}, () => false), 'ffmpeg');
 
   // 6. CLI surface: --help, unknown flag (exit 2), forbidden Gemini URL (exit 4)
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1409,13 +1444,13 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   assert.match(helpRes.stdout, /window\.DURATION/);
   assert.match(helpRes.stdout, /window\.renderFrame/);
 
-  const badFlag = cp.spawnSync(process.execPath, [uactScript, 'render-video', 'a.html', '--out', demoO, '--bogus'], { encoding: 'utf8' });
+  const badFlag = cp.spawnSync(process.execPath, [uactScript, 'render-video', 'a.html', '--out', 'D:\\example\\tmp\\x.mp4', '--bogus'], { encoding: 'utf8' });
   assert.equal(badFlag.status, 2);
   assert.match(badFlag.stderr, /Unknown flag\(s\) for "render-video"/);
 
   const forbRes = cp.spawnSync(
     process.execPath,
-    [uactScript, 'render-video', 'https://gemini.google.com/app', '--out', demoO, '--json'],
+    [uactScript, 'render-video', 'https://gemini.google.com/app', '--out', 'D:\\example\\tmp\\x.mp4', '--json'],
     { encoding: 'utf8' },
   );
   assert.equal(forbRes.status, 4);
@@ -1424,7 +1459,8 @@ test('render-video: option parsing, frame plan calculation, port/URL guards, and
   assert.equal(forbJson.error.code, 'url_forbidden');
 });
 
-test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag, challenge hints, protected AX redaction & fill --from-env', () => {
+test('Human biometrics (key dwell, safe click offset, adaptive path), protected AX redaction & fill --from-env CLI guards', () => {
+  // 1. Key dwell & gap samplers stay within natural human bounds
   for (let i = 0; i < 60; i++) {
     const dwell = sampleHumanKeyDwellMs();
     const gap = sampleHumanKeyGapMs();
@@ -1432,6 +1468,7 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
     assert.ok(gap >= 20 && gap <= 83, `gap out of range: ${gap}`);
   }
 
+  // 2. Safe click offset stays strictly inside inner 30%..70% box & returns 0 for tiny icons
   assert.deepEqual(sampleSafeClickOffset(6, 6), { dx: 0, dy: 0 });
   const seenOffsets = new Set();
   for (let i = 0; i < 80; i++) {
@@ -1441,16 +1478,18 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
   }
   assert.ok(seenOffsets.size > 5, `Expected non-degenerate click spread, got ${seenOffsets.size} unique coords`);
 
+  // 3. Distance-adaptive Bezier path (longer distances produce more points than tiny hops)
   const shortPts = generateHumanPath(100, 100, 120, 110, { vw: 1280, vh: 800 });
   const longPts = generateHumanPath(50, 100, 950, 500, { vw: 1280, vh: 800 });
-  assert.ok(shortPts.length >= 7 && shortPts.length <= 14);
-  assert.ok(longPts.length > shortPts.length && longPts.length <= 18);
+  assert.ok(shortPts.length >= 7 && shortPts.length <= 14, `shortPts=${shortPts.length}`);
+  assert.ok(longPts.length > shortPts.length && longPts.length <= 18, `longPts=${longPts.length} vs shortPts=${shortPts.length}`);
   assert.equal(longPts[longPts.length - 1].x, 950);
   assert.equal(longPts[longPts.length - 1].y, 500);
 
+  // 4. TargetAxStore redacts protected/password field values & descendant StaticText while preserving field label
   const store = new TargetAxStore();
   const snap = store.buildSnapshot([
-    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Login' }, backendDOMNodeId: 1, childIds: ['2', '3', '4'] },
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Login' }, backendDOMNodeId: 1, childIds: ['2', '3'] },
     {
       nodeId: '2',
       role: { value: 'textbox' },
@@ -1488,6 +1527,7 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
   assert.doesNotMatch(snap.text, /SuperSecret123!|••••/);
   assert.match(snap.text, /textbox "Username" \[value="alice"/);
 
+  // 5. CLI guards for fill --from-env & --activate help
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const uactScript = path.join(testDir, '..', 'uact.mjs');
 
@@ -1500,7 +1540,6 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
   assert.equal(actHelp.status, 0);
   assert.match(actHelp.stdout, /--activate/);
   assert.match(actHelp.stdout, /fromEnv/);
-  assert.match(actHelp.stdout, /"op":"drag"/);
 
   const missingEnv = cp.spawnSync(
     process.execPath,
@@ -1518,6 +1557,7 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
   assert.equal(conflictVal.status, 2);
   assert.match(conflictVal.stdout, /cannot combine positional/);
 
+  // 6. drag op validation & passive challenge hint detection (zero false positives)
   assert.doesNotThrow(() => preValidateBrowserSteps([
     { op: 'drag', ref: 'b1_1:1', toRef: 'b1_1:2' },
     { op: 'drag', ref: 'b1_1:1', dx: 180, dy: 0 },
@@ -1525,6 +1565,7 @@ test('v2.6: human biometrics (key dwell, safe click offset, adaptive path), drag
   ]));
   assert.throws(() => preValidateBrowserSteps([{ op: 'drag', ref: 'b1_1:1' }]), /requires target/);
   assert.throws(() => preValidateBrowserSteps([{ op: 'drag', x1: -5, y1: 10, x2: 50, y2: 10 }]), /must be >= 0/);
+  assert.match(actHelp.stdout, /"op":"drag"/);
 
   assert.equal(detectChallengeHint({ url: 'https://example.com/login', title: 'Sign in - SMS Verification', frameUrls: [] }), null);
   assert.equal(detectChallengeHint({ url: 'https://example.com', title: 'Just a moment...', frameUrls: [] })?.vendor, 'cloudflare_turnstile');

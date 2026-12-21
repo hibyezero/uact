@@ -54,7 +54,7 @@ const FORWARDED_EVENTS = new Set([
 
 const attachedTabs = new Set();
 const userCanceledTabs = new Set(); // A1+A6: Persisted to chrome.storage.session across SW restarts
-const autoAcceptDialogTabs = new Set(); // Opt-in tabs (e.g. maitian uact-shim) that auto-accept JS/beforeunload dialogs
+const autoAcceptDialogTabs = new Set(); // Opt-in tabs (e.g. automation clients) that auto-accept JS/beforeunload dialogs
 const userAddedTabs = new Set(); // Tabs manually added to UACT group by user toolbar click
 let loadStatePromise = null;
 let ws = null;

@@ -497,6 +497,34 @@ public static class UactWinNative {
         Thread.Sleep(60);
     }
 
+    // Global SendInput always lands in the CURRENT foreground window, not in hwnd.
+    // Every SendInput path must pass these guards so keys/clicks never leak into the user's other windows.
+    private const uint GA_ROOTOWNER = 3;
+
+    private static IntPtr RootOwner(IntPtr h) {
+        if (h == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr r = GetAncestor(h, GA_ROOTOWNER);
+        return r == IntPtr.Zero ? h : r;
+    }
+
+    public static void AssertForeground(long hwndVal) {
+        IntPtr hwnd = new IntPtr(hwndVal);
+        if (!IsWindow(hwnd)) throw new Exception("window_not_found: Window handle no longer exists");
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero || RootOwner(fg) != RootOwner(hwnd)) {
+            throw new Exception("foreground_mismatch: target window " + hwndVal + " is not the foreground window (foreground=" + fg.ToInt64() + "); refused to send global input. Use a UIA elementToken for background actions, or retry with --foreground.");
+        }
+    }
+
+    public static void AssertPointInTarget(long hwndVal, int x, int y) {
+        IntPtr hwnd = new IntPtr(hwndVal);
+        POINT pt; pt.X = x; pt.Y = y;
+        IntPtr hit = WindowFromPoint(pt);
+        if (hit == IntPtr.Zero || RootOwner(hit) != RootOwner(hwnd)) {
+            throw new Exception("hit_mismatch: point (" + x + "," + y + ") is covered by another window (hit=" + hit.ToInt64() + ", target=" + hwndVal + "); refused to send global mouse input.");
+        }
+    }
+
     private static void SendMouseClickAt(int x, int y, string button, int clickCount, bool human) {
         if (human) {
             SetCursorPos(x - 6, y - 4);
@@ -526,6 +554,8 @@ public static class UactWinNative {
 
         if (hasCoord) {
             if (foreground) EnsureForeground(hwnd);
+            AssertForeground(hwndVal);
+            AssertPointInTarget(hwndVal, coordX, coordY);
             SendMouseClickAt(coordX, coordY, button, clickCount, human);
             return new Dictionary<string, object> { { "method", "coord_sendinput" }, { "x", coordX }, { "y", coordY } };
         }
@@ -563,6 +593,8 @@ public static class UactWinNative {
         int cx = (int)Math.Round(rect.X + rect.Width / 2.0);
         int cy = (int)Math.Round(rect.Y + rect.Height / 2.0);
         EnsureForeground(hwnd);
+        AssertForeground(hwndVal);
+        AssertPointInTarget(hwndVal, cx, cy);
         SendMouseClickAt(cx, cy, button, clickCount, human);
         return new Dictionary<string, object> { { "method", "foreground_sendinput" }, { "x", cx }, { "y", cy } };
     }
@@ -584,26 +616,35 @@ public static class UactWinNative {
 
         // Focus + Ctrl+A + Backspace + Unicode SendInput
         EnsureForeground(hwnd);
+        AssertForeground(hwndVal);
         try { el.SetFocus(); } catch {
             var rect = el.Current.BoundingRectangle;
             if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0) {
-                SendMouseClickAt((int)Math.Round(rect.X + rect.Width / 2.0), (int)Math.Round(rect.Y + rect.Height / 2.0), "left", 1, false);
+                int fx = (int)Math.Round(rect.X + rect.Width / 2.0);
+                int fy = (int)Math.Round(rect.Y + rect.Height / 2.0);
+                AssertPointInTarget(hwndVal, fx, fy);
+                SendMouseClickAt(fx, fy, "left", 1, false);
             }
         }
         Thread.Sleep(40);
+        AssertForeground(hwndVal);
         SendHotkey(new string[] { "Control", "a" });
         Thread.Sleep(25);
+        AssertForeground(hwndVal);
         SendKey("Backspace");
         Thread.Sleep(25);
-        TypeUnicodeText(value ?? "", human);
+        TypeUnicodeText(value ?? "", human, hwndVal);
         return new Dictionary<string, object> { { "method", human ? "human_sendinput" : "sendinput_unicode" } };
     }
 
-    public static void TypeUnicodeText(string text, bool human) {
+    // guardHwnd != 0: re-check the foreground before EVERY character, so if the user switches windows mid-typing we stop at once.
+    public static void TypeUnicodeText(string text, bool human, long guardHwnd) {
+        if (guardHwnd != 0) AssertForeground(guardHwnd);
         if (string.IsNullOrEmpty(text)) return;
         var rng = new Random();
         foreach (char ch in text) {
             if (ch == '\r') continue;
+            if (guardHwnd != 0) AssertForeground(guardHwnd);
             if (ch == '\n') {
                 SendKey("Enter");
                 if (human) Thread.Sleep(rng.Next(20, 50));
@@ -658,7 +699,7 @@ public static class UactWinNative {
         ushort vk = MapKeyToVk(keyName);
         if (vk == 0) {
             if (!string.IsNullOrEmpty(keyName) && keyName.Length == 1) {
-                TypeUnicodeText(keyName, false);
+                TypeUnicodeText(keyName, false, 0);
                 return;
             }
             throw new Exception("invalid_args: Unsupported key name: " + keyName);
@@ -693,18 +734,23 @@ public static class UactWinNative {
         IntPtr hwnd = new IntPtr(hwndVal);
         if (!IsWindow(hwnd)) throw new Exception("window_not_found: Window handle no longer exists");
         if (foreground) EnsureForeground(hwnd);
+        int px = 0, py = 0; bool hasPt = false;
         if (!string.IsNullOrEmpty(token)) {
             var el = ResolveElement(token);
             var rect = el.Current.BoundingRectangle;
             if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0) {
-                SetCursorPos((int)Math.Round(rect.X + rect.Width / 2.0), (int)Math.Round(rect.Y + rect.Height / 2.0));
+                px = (int)Math.Round(rect.X + rect.Width / 2.0); py = (int)Math.Round(rect.Y + rect.Height / 2.0); hasPt = true;
             }
         } else {
             RECT rc;
             if (GetWindowRect(hwnd, out rc)) {
-                SetCursorPos((rc.Left + rc.Right) / 2, (rc.Top + rc.Bottom) / 2);
+                px = (rc.Left + rc.Right) / 2; py = (rc.Top + rc.Bottom) / 2; hasPt = true;
             }
         }
+        if (!hasPt) throw new Exception("element_not_clickable: no scroll point for target window");
+        // Wheel input goes to the window under the cursor: refuse if another window covers the point.
+        AssertPointInTarget(hwndVal, px, py);
+        SetCursorPos(px, py);
         int wheelDelta = deltaY == 0 ? -360 : -deltaY;
         var inputs = new INPUT[1];
         inputs[0].type = INPUT_MOUSE;
@@ -794,7 +840,8 @@ while ($true) {
                     [void][UactWinNative]::SetForegroundWindow([IntPtr]$hwnd)
                     Start-Sleep -Milliseconds 50
                 }
-                [UactWinNative]::TypeUnicodeText($txt, $hum)
+                [UactWinNative]::AssertForeground($hwnd)
+                [UactWinNative]::TypeUnicodeText($txt, $hum, $hwnd)
                 $result = @{ method = 'sendinput_unicode' }
             }
             'press_key' {
@@ -803,6 +850,7 @@ while ($true) {
                     [void][UactWinNative]::SetForegroundWindow([IntPtr]$hwnd)
                     Start-Sleep -Milliseconds 50
                 }
+                [UactWinNative]::AssertForeground($hwnd)
                 [UactWinNative]::SendKey([string]$p.key)
                 $result = @{ key = [string]$p.key }
             }
@@ -813,6 +861,7 @@ while ($true) {
                     Start-Sleep -Milliseconds 50
                 }
                 $keys = @($p.keys | ForEach-Object { [string]$_ })
+                [UactWinNative]::AssertForeground($hwnd)
                 [UactWinNative]::SendHotkey($keys)
                 $result = @{ keys = $keys }
             }

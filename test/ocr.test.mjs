@@ -245,17 +245,20 @@ test('OcrBridge engine fallback chain (rapidocr -> winrt -> tesseract -> ocr_una
     assert.deepEqual(h2, h1);
     assert.equal(all3.getProbeCalls(), probesAfterFirst, 'healthAsync should use TTL cache');
 
-    const rAuto = await all3.bridge.recognizeFile(imgFile);
+    const skipWinPath = process.platform !== 'win32';
+    const skipLinuxPath = process.platform !== 'linux';
+
+    const rAuto = await all3.bridge.recognizeFile(imgFile, { skipPathValidation: skipWinPath });
     assert.equal(rAuto.engine, 'rapidocr');
     assert.equal(rAuto.blocks[0].text, 'FromRapid');
     assert.equal(rAuto.imageWidth, 640);
     assert.equal(rAuto.imageHeight, 480);
 
-    const rWinrt = await all3.bridge.recognizeFile(imgFile, { engine: 'winrt' });
+    const rWinrt = await all3.bridge.recognizeFile(imgFile, { engine: 'winrt', skipPathValidation: skipWinPath });
     assert.equal(rWinrt.engine, 'winrt');
     assert.equal(rWinrt.blocks[0].text, 'FromWinRT');
 
-    const rTess = await all3.bridge.recognizeFile(imgFile, { engine: 'tesseract', lang: 'eng+chi_sim' });
+    const rTess = await all3.bridge.recognizeFile(imgFile, { engine: 'tesseract', lang: 'eng+chi_sim', skipPathValidation: skipWinPath });
     assert.equal(rTess.engine, 'tesseract');
     assert.equal(rTess.blocks[0].text, 'FromTess');
     const tessCall = all3.calls.find((c) => c.args.includes('tsv'));
@@ -263,12 +266,12 @@ test('OcrBridge engine fallback chain (rapidocr -> winrt -> tesseract -> ocr_una
 
     // Case 2: RapidOCR missing -> auto falls back to winrt on Windows
     const noRapid = makeMockBridge({ hasRapid: false, hasWinrt: true, hasTess: true });
-    const rFallback1 = await noRapid.bridge.recognizeFile(imgFile);
+    const rFallback1 = await noRapid.bridge.recognizeFile(imgFile, { skipPathValidation: skipWinPath });
     assert.equal(rFallback1.engine, 'winrt');
 
     // Case 3: RapidOCR + WinRT missing (or Linux) -> auto falls back to tesseract
     const onlyTess = makeMockBridge({ hasRapid: false, hasWinrt: false, hasTess: true, platform: 'linux' });
-    const rFallback2 = await onlyTess.bridge.recognizeFile(imgFile, { skipPathValidation: true });
+    const rFallback2 = await onlyTess.bridge.recognizeFile(imgFile, { skipPathValidation: skipLinuxPath });
     assert.equal(rFallback2.engine, 'tesseract');
 
     // Case 4: None available -> ocr_unavailable (503) with install hint
@@ -276,7 +279,7 @@ test('OcrBridge engine fallback chain (rapidocr -> winrt -> tesseract -> ocr_una
     const hNone = await none.bridge.healthAsync();
     assert.deepEqual(hNone, { available: false, engines: [], defaultEngine: null });
     await assert.rejects(
-      () => none.bridge.recognizeFile(imgFile, { skipPathValidation: true }),
+      () => none.bridge.recognizeFile(imgFile, { skipPathValidation: skipLinuxPath }),
       (err) => err instanceof OcrError && err.code === 'ocr_unavailable' && err.status === 503 && /rapidocr-onnxruntime/i.test(err.message),
     );
     assert.equal(errorCodeToExitCode('ocr_unavailable', 503), EXIT_CODES.ENV_BLOCKED);
@@ -1116,7 +1119,7 @@ test('P1-1 & P1-2: .runtime/ blocked from external /shot & /ocr, UNC paths block
       statSync: () => { diskIoCalls++; return { isFile: () => true }; },
     };
     for (const unc of ['\\\\attacker.example\\share\\shot.png', '//attacker.example/share/shot.png']) {
-      const uncRes = validateOcrInputPath(unc, {}, { platform: 'win32', cwd: 'C:\\work', tmpdir: 'C:\\Temp', homedir: 'C:\\Users\\demo', ...countingFs });
+      const uncRes = validateOcrInputPath(unc, {}, { platform: 'win32', cwd: 'C:\\work', tmpdir: 'C:\\Temp', homedir: 'C:\\mock-home', ...countingFs });
       assert.equal(uncRes.ok, false);
       assert.equal(uncRes.status, 403);
       assert.equal(uncRes.code, 'ocr_path_forbidden');

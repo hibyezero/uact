@@ -52,7 +52,7 @@ ANDROID_DEVICES (1):
 Examples:
 - `adb:emulator-5554`
 - `adb:R58M40ABCDE`
-- `adb:192.168.1.50:5555`
+- `adb:192.0.2.50:5555`
 
 Only devices in `device` state are actionable. Devices in `offline`, `unauthorized`, or `no_permissions` state are listed under `androidUnavailable` and rejected with clear diagnostics if targeted.
 
